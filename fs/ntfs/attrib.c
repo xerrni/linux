@@ -5533,6 +5533,7 @@ int __ntfs_attr_truncate_vfs(struct ntfs_inode *ni, const s64 newsize,
 	return err;
 }
 
+/* The caller updates i_size. */
 int ntfs_attr_expand_locked(struct ntfs_inode *ni, const s64 newsize,
 			    const s64 prealloc_size,
 			   struct ntfs_inode *locked_ni)
@@ -5573,8 +5574,6 @@ int ntfs_attr_expand_locked(struct ntfs_inode *ni, const s64 newsize,
 		err = ntfs_resident_attr_resize(ni, newsize, prealloc_size,
 						NVolDisableSparse(ni->vol) ?
 						HOLES_NO : HOLES_OK);
-	if (!err)
-		i_size_write(VFS_I(ni), newsize);
 	ntfs_debug("Return status %d\n", err);
 	return err;
 }
@@ -5738,6 +5737,11 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 			err = -EIO;
 		goto out;
 	}
+
+	/* The zeroing holds the locks, so do not zero too much. */
+	if (zero_new)
+		clu_count = min_t(s64, clu_count,
+				  max(SZ_16M >> vol->cluster_size_bits, 1));
 
 	/* Search backwards to find the best lcn to start seek from. */
 	rlc = rl;
