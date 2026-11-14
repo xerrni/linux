@@ -1908,10 +1908,22 @@ merge_src_rle:
 	return new_rl;
 }
 
-struct runlist_element *ntfs_rl_punch_hole(struct runlist_element *dst_rl, int dst_cnt,
-				    s64 start_vcn, s64 len,
-				    struct runlist_element **punch_rl,
-				    size_t *new_rl_cnt)
+/*
+ * ntfs_rl_punch_hole_keep_dst - punch a hole into a runlist, keeping the input
+ * @dst_rl: runlist to punch the hole into
+ * @dst_cnt: number of elements of @dst_rl, its terminator included
+ * @start_vcn: first vcn of the hole
+ * @len: number of clusters of the hole
+ * @punch_rl: on success, set to a new runlist of the runs the hole replaced
+ * @new_rl_cnt: on success, set to the number of elements of the new runlist
+ *
+ * Like ntfs_rl_punch_hole(), but @dst_rl is neither modified nor deallocated,
+ * on success or on error, and remains the caller's to kvfree(), e.g. to
+ * restore it if a later step fails.
+ */
+struct runlist_element *ntfs_rl_punch_hole_keep_dst(struct runlist_element *dst_rl,
+		int dst_cnt, s64 start_vcn, s64 len,
+		struct runlist_element **punch_rl, size_t *new_rl_cnt)
 {
 	struct runlist_element *s_rl, *e_rl, *new_rl, *dst_3rd_rl, hole_rl[1];
 	s64 end_vcn;
@@ -2055,7 +2067,25 @@ struct runlist_element *ntfs_rl_punch_hole(struct runlist_element *dst_rl, int d
 	/* punch_cnt elements of dst are replaced with one hole */
 	*new_rl_cnt = dst_cnt - (punch_cnt - (int)begin_split - (int)end_split) +
 		1 - merge_cnt;
-	kvfree(dst_rl);
+	return new_rl;
+}
+
+/*
+ * ntfs_rl_punch_hole - punch a hole into a runlist
+ *
+ * See ntfs_rl_punch_hole_keep_dst().  On success, @dst_rl is deallocated.
+ */
+struct runlist_element *ntfs_rl_punch_hole(struct runlist_element *dst_rl, int dst_cnt,
+				    s64 start_vcn, s64 len,
+				    struct runlist_element **punch_rl,
+				    size_t *new_rl_cnt)
+{
+	struct runlist_element *new_rl;
+
+	new_rl = ntfs_rl_punch_hole_keep_dst(dst_rl, dst_cnt, start_vcn, len,
+					     punch_rl, new_rl_cnt);
+	if (!IS_ERR(new_rl))
+		kvfree(dst_rl);
 	return new_rl;
 }
 
