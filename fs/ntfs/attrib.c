@@ -6064,6 +6064,100 @@ out_rl:
 	return ret;
 }
 
+/*
+ * ntfs_attr_replace_clusters - replace the clusters of a range of an attribute
+ * @ni:		ntfs inode of the non-resident attribute
+ * @vcn:	first vcn of the range
+ * @len:	number of clusters of the range
+ * @new_rl:	runlist of the clusters to put in the range, or NULL for a hole
+ * @keep_new:	set on error when the clusters of @new_rl must stay allocated;
+ *		may be NULL when @new_rl is NULL
+ *
+ * Replace the runs of the range by @new_rl, or by a hole, in the runlist and
+ * in the mapping pairs under one hold of the runlist lock, and only then free
+ * the clusters the range had.  On error the runlist and the mapping pairs
+ * describe the old range again, its clusters are untouched, and the clusters
+ * of @new_rl are the caller's to free.  If the old mapping pairs cannot be
+ * written back either, the volume is marked with errors and *@keep_new, if
+ * given, is set, because the MFT records may still point to @new_rl and its
+ * clusters must stay allocated.  @new_rl is neither modified nor freed.
+ *
+ * Return 0 on success or a negative error code.
+ */
+int ntfs_attr_replace_clusters(struct ntfs_inode *ni, s64 vcn, s64 len,
+			       struct runlist_element *new_rl, bool *keep_new)
+{
+	struct ntfs_volume *vol = ni->vol;
+	struct runlist_element *old_rl, *punch_rl = NULL, *rl;
+	size_t old_count, new_count;
+	bool mp_changed = false;
+	int err;
+
+	if (keep_new)
+		*keep_new = false;
+	down_write(&ni->runlist.lock);
+	err = ntfs_attr_map_whole_runlist(ni);
+	if (err)
+		goto unlock;
+	old_rl = ni->runlist.rl;
+	old_count = ni->runlist.count;
+	if (!old_rl || !ntfs_rl_find_vcn_nolock(old_rl, vcn)) {
+		err = -EIO;
+		goto unlock;
+	}
+
+	rl = ntfs_rl_punch_hole_keep_dst(old_rl, (int)old_count, vcn, len,
+					 &punch_rl, &new_count);
+	if (IS_ERR(rl)) {
+		err = PTR_ERR(rl);
+		goto unlock;
+	}
+	ni->runlist.rl = rl;
+	ni->runlist.count = new_count;
+
+	if (new_rl) {
+		rl = ntfs_runlists_merge_keep_src(&ni->runlist, new_rl, 0,
+						  &new_count);
+		if (IS_ERR(rl)) {
+			ntfs_error(vol->sb, "Failed to merge runlists");
+			err = PTR_ERR(rl);
+			goto restore;
+		}
+		ni->runlist.rl = rl;
+		ni->runlist.count = new_count;
+	}
+
+	mp_changed = true;
+	err = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
+	if (err)
+		goto restore;
+	up_write(&ni->runlist.lock);
+	kvfree(old_rl);
+
+	if (ntfs_cluster_free_from_rl(vol, punch_rl)) {
+		ntfs_error(vol->sb, "Failed to free the clusters of a replaced range");
+		NVolSetErrors(vol);
+	}
+	kvfree(punch_rl);
+	return 0;
+
+restore:
+	kvfree(ni->runlist.rl);
+	ni->runlist.rl = old_rl;
+	ni->runlist.count = old_count;
+	/* The mapping pairs may be half written: write the old ones again. */
+	if (mp_changed && ntfs_attr_update_mapping_pairs_locked(ni, 0, ni)) {
+		ntfs_error(vol->sb, "Failed to restore the mapping pairs of a replaced range");
+		NVolSetErrors(vol);
+		if (keep_new)
+			*keep_new = true;
+	}
+	kvfree(punch_rl);
+unlock:
+	up_write(&ni->runlist.lock);
+	return err;
+}
+
 int ntfs_non_resident_attr_punch_hole(struct ntfs_inode *ni, s64 start_vcn, s64 len)
 {
 	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
