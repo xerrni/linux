@@ -5474,6 +5474,13 @@ static int btrfs_setsize(struct inode *inode, struct iattr *attr)
 			if (ret2)
 				return ret2;
 			i_size_write(inode, BTRFS_I(inode)->disk_i_size);
+			/*
+			 * truncate_setsize() zeroed the end of the block of the
+			 * new size in the page cache. Read it from disk again.
+			 */
+			invalidate_inode_pages2_range(inode->i_mapping,
+						      newsize >> PAGE_SHIFT,
+						      newsize >> PAGE_SHIFT);
 		}
 	}
 
@@ -7879,6 +7886,7 @@ static int btrfs_truncate(struct btrfs_inode *inode, bool skip_writeback)
 	const u64 min_size = btrfs_calc_metadata_size(fs_info, 1);
 	const u64 lock_start = round_down(inode->vfs_inode.i_size, fs_info->sectorsize);
 	const u64 i_size_up = round_up(inode->vfs_inode.i_size, fs_info->sectorsize);
+	u64 size_on_error;
 
 	/* Our inode is locked and the i_size can't be changed concurrently. */
 	btrfs_assert_inode_locked(inode);
@@ -7888,6 +7896,9 @@ static int btrfs_truncate(struct btrfs_inode *inode, bool skip_writeback)
 		if (ret)
 			return ret;
 	}
+
+	/* The extents past the old size hold no data, so never go above it. */
+	size_on_error = max(inode->disk_i_size, control.new_size);
 
 	/*
 	 * Yes ladies and gentlemen, this is indeed ugly.  We have a couple of
@@ -7960,7 +7971,17 @@ static int btrfs_truncate(struct btrfs_inode *inode, bool skip_writeback)
 		ret = btrfs_truncate_inode_items(trans, root, &control);
 
 		inode_sub_bytes(&inode->vfs_inode, control.sub_bytes);
-		btrfs_inode_safe_disk_i_size_write(inode, control.last_size);
+		/*
+		 * On an error btrfs_setsize() sets i_size to this disk_i_size.
+		 * Extents are deleted down to last_size, unless we have to
+		 * truncate the block of an inline extent below: nothing was
+		 * deleted when last_size is the new size then, and the inline
+		 * extent has all its data until that is done.
+		 */
+		if (ret != BTRFS_NEED_TRUNCATE_BLOCK ||
+		    control.last_size > control.new_size)
+			size_on_error = min(size_on_error, control.last_size);
+		btrfs_inode_safe_disk_i_size_write(inode, size_on_error);
 
 		btrfs_unlock_extent(&inode->io_tree, lock_start, (u64)-1, &cached_state);
 
