@@ -1178,6 +1178,7 @@ static loff_t ntfs_dirty_range_end(struct address_space *mapping,
 	pgoff_t index = folio_next_index(folio);
 	pgoff_t last = min_t(loff_t, DIV_ROUND_UP(end, PAGE_SIZE), ULONG_MAX);
 
+	return end;	/* MEASUREMENT ONLY: skip the dirty lookup */
 	while (index < last &&
 	       xa_get_mark(&mapping->i_pages, index, PAGECACHE_TAG_DIRTY))
 		index++;
