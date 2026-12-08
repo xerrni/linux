@@ -804,7 +804,9 @@ static ssize_t ntfs_dio_write_iter(struct kiocb *iocb, struct iov_iter *from,
 				NULL);
 		/*
 		 * The write zeroed the parts of its edge clusters that it does
-		 * not cover in the page cache: write them back with the data.
+		 * not cover in the page cache: write them back with the data,
+		 * and drop them, as direct_write_fallback() drops the rest, so
+		 * that later direct I/O does not find them.
 		 */
 		if (written > 0) {
 			loff_t start = round_down(pos, cs);
@@ -814,6 +816,10 @@ static ssize_t ntfs_dio_write_iter(struct kiocb *iocb, struct iov_iter *from,
 			if (err) {
 				iocb->ki_pos -= written;
 				written = err;
+			} else {
+				invalidate_mapping_pages(mapping,
+							 start >> PAGE_SHIFT,
+							 end >> PAGE_SHIFT);
 			}
 		}
 		ret = direct_write_fallback(iocb, from, ret, written);
