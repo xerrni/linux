@@ -749,7 +749,7 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 			ntfs_base_inode(ni) : ni;
 	struct ntfs_volume *vol = ni->vol;
 	loff_t vcn_ofs, rl_length;
-	s64 vcn, start_lcn, lcn_count;
+	s64 vcn, end_vcn, start_lcn, lcn_count;
 	bool balloc = false, update_mp, zero_new;
 	int err;
 	s64 max_clu_count =
@@ -784,9 +784,10 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 	 * so a NOWAIT write that met a hole after the first mapping would
 	 * return -EAGAIN with that part written.  Check the whole range first.
 	 */
+	end_vcn = ntfs_bytes_to_cluster(vol, round_up(offset + length,
+						    vol->cluster_size));
 	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_DIO && flags & IOMAP_NOWAIT &&
-	    ntfs_range_has_hole(ni, vcn, ntfs_bytes_to_cluster(vol,
-				round_up(offset + length, vol->cluster_size)))) {
+	    ntfs_range_has_hole(ni, vcn, end_vcn)) {
 		up_write(&ni->runlist.lock);
 		mutex_unlock(&mrec_ni->mrec_lock);
 		return -EAGAIN;
