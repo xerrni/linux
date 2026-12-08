@@ -785,7 +785,7 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 	 * return -EAGAIN with that part written.  Check the whole range first.
 	 */
 	end_vcn = ntfs_bytes_to_cluster(vol, round_up(offset + length,
-						    vol->cluster_size));
+						      vol->cluster_size));
 	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_DIO && flags & IOMAP_NOWAIT &&
 	    ntfs_range_has_hole(ni, vcn, end_vcn)) {
 		up_write(&ni->runlist.lock);
