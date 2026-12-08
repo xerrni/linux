@@ -722,22 +722,24 @@ remap_rl:
 #define	NTFS_IOMAP_FLAGS_ZERO_NEW	BIT(5)
 
 /*
- * Return true if clusters [vcn, end) of @ni have a hole, or a part of the
- * runlist that is not mapped.  The caller holds ni->runlist.lock.
+ * Return true if clusters [vcn, end) of @ni are all allocated, false if a
+ * hole, a delalloc run or a part of the runlist that is not mapped lies in
+ * the range.
  */
-static bool ntfs_range_has_hole(struct ntfs_inode *ni, s64 vcn, s64 end)
+static bool ntfs_range_is_allocated(struct ntfs_inode *ni, s64 vcn, s64 end)
 {
 	struct runlist_element *rl;
 
+	lockdep_assert_held(&ni->runlist.lock);
 	rl = __ntfs_attr_find_vcn_nolock(&ni->runlist, vcn);
 	if (IS_ERR(rl))
-		return true;
+		return false;
 	for (; vcn < end; rl++) {
-		if (!rl->length || rl->lcn < LCN_DELALLOC)
-			return true;
+		if (!rl->length || rl->lcn < 0)
+			return false;
 		vcn = rl->vcn + rl->length;
 	}
-	return false;
+	return true;
 }
 
 static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
@@ -782,12 +784,13 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 	/*
 	 * iomap submits the bios of each mapping before it asks for the next,
 	 * so a NOWAIT write that met a hole after the first mapping would
-	 * return -EAGAIN with that part written.  Check the whole range first.
+	 * return -EAGAIN with that part written, and one that met a delalloc
+	 * run would block to allocate it.  Check the whole range first.
 	 */
 	end_vcn = ntfs_bytes_to_cluster(vol, round_up(offset + length,
 						      vol->cluster_size));
 	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_DIO && flags & IOMAP_NOWAIT &&
-	    ntfs_range_has_hole(ni, vcn, end_vcn)) {
+	    !ntfs_range_is_allocated(ni, vcn, end_vcn)) {
 		up_write(&ni->runlist.lock);
 		mutex_unlock(&mrec_ni->mrec_lock);
 		return -EAGAIN;
