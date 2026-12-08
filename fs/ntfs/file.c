@@ -827,6 +827,7 @@ static int ntfs_expand_for_write(struct ntfs_inode *ni, loff_t end)
 {
 	struct ntfs_volume *vol = ni->vol;
 	struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
+	loff_t old_size = i_size_read(VFS_I(ni));
 	loff_t prealloc_size = 0;
 	int err;
 
@@ -845,6 +846,14 @@ static int ntfs_expand_for_write(struct ntfs_inode *ni, loff_t end)
 	mutex_lock(&mrec_ni->mrec_lock);
 	err = ntfs_attr_expand(ni, end, prealloc_size);
 	mutex_unlock(&mrec_ni->mrec_lock);
+	/*
+	 * Write-protect the page that held the old end of file, so that the
+	 * next store to it through a shared mapping goes through
+	 * ->page_mkwrite(), as after truncate up and fallocate.
+	 */
+	if (!err)
+		ntfs_pagecache_extend(VFS_I(ni), old_size,
+				      i_size_read(VFS_I(ni)));
 
 	return err;
 }
