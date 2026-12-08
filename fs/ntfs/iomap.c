@@ -1184,7 +1184,7 @@ static loff_t ntfs_dirty_range_end(struct ntfs_writeback_ctx *ctx,
 {
 	struct address_space *mapping = ctx->wpc.inode->i_mapping;
 	pgoff_t index = folio_next_index(folio);
-	pgoff_t last = min_t(loff_t, DIV_ROUND_UP(end, PAGE_SIZE), ULONG_MAX);
+	pgoff_t last = min_t(u64, DIV_ROUND_UP(end, PAGE_SIZE), ULONG_MAX);
 
 	/*
 	 * When the allocation of an earlier mapping came up short, writeback
