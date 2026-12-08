@@ -1172,15 +1172,28 @@ static loff_t ntfs_writeback_run_end(struct inode *inode, struct folio *folio,
  * lock (page faults, splice) would map the new clusters and read what they
  * held before.
  */
-static loff_t ntfs_dirty_range_end(struct address_space *mapping,
+static loff_t ntfs_dirty_range_end(struct ntfs_writeback_ctx *ctx,
 				   struct folio *folio, loff_t end)
 {
+	struct address_space *mapping = ctx->wpc.inode->i_mapping;
 	pgoff_t index = folio_next_index(folio);
 	pgoff_t last = min_t(loff_t, DIV_ROUND_UP(end, PAGE_SIZE), ULONG_MAX);
 
+	/*
+	 * When the allocation of an earlier mapping came up short, writeback
+	 * comes back here for a folio inside the range that was found dirty
+	 * then.  Look only past that range, or a file written into fragmented
+	 * free space is scanned once per extent.  A folio of the range that
+	 * is clean by now was written back or truncated, and a buffered write
+	 * that dirties it again is held off by ntfs_uncopied_limit().
+	 */
+	if (folio->index >= ctx->dirty_index && index < ctx->dirty_end)
+		index = ctx->dirty_end;
 	while (index < last &&
 	       xa_get_mark(&mapping->i_pages, index, PAGECACHE_TAG_DIRTY))
 		index++;
+	ctx->dirty_index = folio->index;
+	ctx->dirty_end = index;
 	return min_t(loff_t, (loff_t)index << PAGE_SHIFT, end);
 }
 
@@ -1223,6 +1236,8 @@ static ssize_t ntfs_writeback_range(struct iomap_writepage_ctx *wpc,
 {
 	if (offset < wpc->iomap.offset ||
 	    offset >= wpc->iomap.offset + wpc->iomap.length) {
+		struct ntfs_writeback_ctx *ctx =
+			container_of(wpc, struct ntfs_writeback_ctx, wpc);
 		struct inode *inode = wpc->inode;
 		loff_t end = NTFS_I(inode)->allocated_size;
 		int ntfs_iomap_flags = NTFS_IOMAP_FLAGS_WRITEBACK;
@@ -1235,8 +1250,7 @@ static ssize_t ntfs_writeback_range(struct iomap_writepage_ctx *wpc,
 		if (!allocated) {
 			end = offset + min_t(u64, end - offset,
 					     NTFS_WRITEBACK_MAP_MAX);
-			end = ntfs_dirty_range_end(inode->i_mapping, folio,
-						   end);
+			end = ntfs_dirty_range_end(ctx, folio, end);
 			end = ntfs_writeback_cluster_end(inode, folio, offset,
 							 end, &zero);
 		}
