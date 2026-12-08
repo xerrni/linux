@@ -721,6 +721,25 @@ remap_rl:
 /* Zero the clusters ->iomap_begin() allocates before mapping them. */
 #define	NTFS_IOMAP_FLAGS_ZERO_NEW	BIT(5)
 
+/*
+ * Return true if clusters [vcn, end) of @ni have a hole, or a part of the
+ * runlist that is not mapped.  The caller holds ni->runlist.lock.
+ */
+static bool ntfs_range_has_hole(struct ntfs_inode *ni, s64 vcn, s64 end)
+{
+	struct runlist_element *rl;
+
+	rl = __ntfs_attr_find_vcn_nolock(&ni->runlist, vcn);
+	if (IS_ERR(rl))
+		return true;
+	for (; vcn < end; rl++) {
+		if (!rl->length || rl->lcn < LCN_DELALLOC)
+			return true;
+		vcn = rl->vcn + rl->length;
+	}
+	return false;
+}
+
 static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 		loff_t offset, loff_t length, unsigned int flags,
 		struct iomap *iomap, int ntfs_iomap_flags)
@@ -760,6 +779,18 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_DIO)
 		zero_new = true;
 	down_write(&ni->runlist.lock);
+	/*
+	 * iomap submits the bios of each mapping before it asks for the next,
+	 * so a NOWAIT write that met a hole after the first mapping would
+	 * return -EAGAIN with that part written.  Check the whole range first.
+	 */
+	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_DIO && flags & IOMAP_NOWAIT &&
+	    ntfs_range_has_hole(ni, vcn, ntfs_bytes_to_cluster(vol,
+				round_up(offset + length, vol->cluster_size)))) {
+		up_write(&ni->runlist.lock);
+		mutex_unlock(&mrec_ni->mrec_lock);
+		return -EAGAIN;
+	}
 	/*
 	 * ntfs_writeback_range() checked the uncopied range under an earlier
 	 * hold of this lock.  A write may have started since and made clusters
