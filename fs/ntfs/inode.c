@@ -2656,12 +2656,12 @@ static int __ntfs_extend_initialized_size(struct inode *vi,
 		zero_end = max(offset, min(new_size, zero_end));
 		if (direct && zero_end > offset) {
 			struct ntfs_volume *vol = ni->vol;
+			s64 vcn = ntfs_bytes_to_cluster(vol, offset);
+			s64 end = ntfs_bytes_to_cluster(vol, zero_end +
+							vol->cluster_size - 1);
 
 			down_read(&ni->runlist.lock);
-			if (!ntfs_range_has_hole(ni,
-					ntfs_bytes_to_cluster(vol, offset),
-					ntfs_bytes_to_cluster(vol, zero_end +
-						vol->cluster_size - 1)))
+			if (!ntfs_range_has_hole(ni, vcn, end))
 				zero_end = offset;
 			up_read(&ni->runlist.lock);
 		}
