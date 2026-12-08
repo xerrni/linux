@@ -846,6 +846,15 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 					     &zero_new) - offset;
 		max_clu_count = ntfs_bytes_to_cluster(vol, length +
 						      vol->cluster_size - 1);
+		/*
+		 * A write can have raised initialized_size since
+		 * ntfs_writeback_cluster_end() looked at it, over folios of the
+		 * last cluster that are not dirty.
+		 */
+		if (vol->cluster_size > PAGE_SIZE &&
+		    (offset + length) & vol->cluster_size_mask &&
+		    offset + length < round_up(ni->initialized_size, PAGE_SIZE))
+			zero_new = true;
 	}
 	err = ntfs_attr_map_cluster(ni, vcn, &start_lcn, &lcn_count,
 			max_clu_count, &balloc, update_mp,
