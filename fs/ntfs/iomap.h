@@ -36,4 +36,5 @@ extern const struct iomap_write_ops ntfs_iomap_folio_ops;
 extern const struct iomap_write_ops ntfs_iomap_copy_ops;
 extern int ntfs_dio_zero_range(struct inode *inode, loff_t offset, loff_t length);
 int ntfs_zero_range_unkillable(struct inode *inode, loff_t pos, loff_t len);
+bool ntfs_range_has_hole(struct ntfs_inode *ni, s64 vcn, s64 end);
 #endif /* _LINUX_NTFS_IOMAP_H */

@@ -725,7 +725,7 @@ remap_rl:
  * Return true if clusters [vcn, end) of @ni have a hole, or a part of the
  * runlist that is not mapped.  The caller holds ni->runlist.lock.
  */
-static bool ntfs_range_has_hole(struct ntfs_inode *ni, s64 vcn, s64 end)
+bool ntfs_range_has_hole(struct ntfs_inode *ni, s64 vcn, s64 end)
 {
 	struct runlist_element *rl;
 

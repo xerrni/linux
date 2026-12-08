@@ -2601,11 +2601,14 @@ int ntfs_show_options(struct seq_file *sf, struct dentry *root)
 }
 
 /*
- * The caller must hold @vi's mapping invalidate lock.
+ * Zero from the initialized size to @offset, where a write to @new_size
+ * starts, and raise the initialized size to @new_size.  @direct tells that
+ * the write is a direct one.  The caller must hold @vi's mapping invalidate
+ * lock.
  */
 static int __ntfs_extend_initialized_size(struct inode *vi,
 					  const loff_t offset,
-					  const loff_t new_size)
+					  const loff_t new_size, bool direct)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
@@ -2643,10 +2646,25 @@ static int __ntfs_extend_initialized_size(struct inode *vi,
 		 * into it: the new size is set before the copy, and writeback
 		 * that allocates the cluster meanwhile writes only its dirty
 		 * blocks, so its other blocks below the new size would read
-		 * what the disk held there before.
+		 * what the disk held there before.  A direct write puts its
+		 * data on the disk itself, and zeroing its range in the page
+		 * cache would only have the data written twice.  It goes
+		 * through the page cache from the first hole on, though, so
+		 * it needs the zeroing too when that cluster lies past a hole.
 		 */
 		zero_end = round_up(old_init_size, ni->vol->cluster_size);
 		zero_end = max(offset, min(new_size, zero_end));
+		if (direct && zero_end > offset) {
+			struct ntfs_volume *vol = ni->vol;
+
+			down_read(&ni->runlist.lock);
+			if (!ntfs_range_has_hole(ni,
+					ntfs_bytes_to_cluster(vol, offset),
+					ntfs_bytes_to_cluster(vol, zero_end +
+						vol->cluster_size - 1)))
+				zero_end = offset;
+			up_read(&ni->runlist.lock);
+		}
 		if (old_init_size < zero_end) {
 			err = iomap_zero_range(vi, old_init_size,
 					       zero_end - old_init_size,
@@ -2665,12 +2683,12 @@ out:
 }
 
 int ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
-				 const loff_t new_size)
+				 const loff_t new_size, bool direct)
 {
 	int err;
 
 	filemap_invalidate_lock(vi->i_mapping);
-	err = __ntfs_extend_initialized_size(vi, offset, new_size);
+	err = __ntfs_extend_initialized_size(vi, offset, new_size, direct);
 	filemap_invalidate_unlock(vi->i_mapping);
 	return err;
 }
@@ -4196,7 +4214,7 @@ s64 ntfs_inode_attr_pwrite(struct inode *vi, s64 pos, s64 count, u8 *buf, bool s
 		 * invalidate lock.
 		 */
 		ret = __ntfs_extend_initialized_size(vi, pos + count,
-				pos + count);
+				pos + count, false);
 		modified |= ni->initialized_size != old_init_size;
 		if (!ret)
 			ret = ntfs_attr_fallocate(ni, pos, count, true);
