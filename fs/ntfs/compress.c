@@ -1417,7 +1417,7 @@ static int ntfs_write_cb(struct ntfs_inode *ni, loff_t pos, struct page **pages,
 	u32 done;
 	int err;
 	u32 cb_clusters = ni->itype.compressed.block_clusters;
-	struct bio *bio = NULL;
+	struct bio *bio = NULL, *prev;
 	loff_t cb_pos, new_length;
 	s64 new_vcn;
 
@@ -1493,7 +1493,13 @@ static int ntfs_write_cb(struct ntfs_inode *ni, loff_t pos, struct page **pages,
 		goto out;
 	}
 
+	/*
+	 * One bio per run, chained so that the runs are written in parallel
+	 * and waited for once.
+	 */
 	done = 0;
+	err = 0;
+	prev = NULL;
 	for (rl = rlc; rl->length && done < bio_size; rl++) {
 		u32 run_size = min_t(s64, bio_size - done,
 				     ntfs_cluster_to_bytes(vol, rl->length));
@@ -1511,18 +1517,30 @@ static int ntfs_write_cb(struct ntfs_inode *ni, loff_t pos, struct page **pages,
 			if (bio_add_page(bio, ws->pages[done >> PAGE_SHIFT],
 					 len, off) != len) {
 				err = -EIO;
-				bio_put(bio);
-				goto free_rlc;
+				break;
 			}
 			done += len;
 			run_size -= len;
 		}
-
-		err = submit_bio_wait(bio);
-		bio_put(bio);
-		if (err)
-			goto free_rlc;
+		if (err) {
+			bio_put(bio);
+			break;
+		}
+		if (prev) {
+			bio_chain(prev, bio);
+			submit_bio(prev);
+		}
+		prev = bio;
 	}
+	if (prev) {
+		int wait_err = submit_bio_wait(prev);
+
+		bio_put(prev);
+		if (!err)
+			err = wait_err;
+	}
+	if (err)
+		goto free_rlc;
 	if (done != bio_size) {
 		err = -EIO;
 		goto free_rlc;
