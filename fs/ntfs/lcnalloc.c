@@ -758,15 +758,12 @@ out:
 	/*
 	 * Count what the bitmap search took in one step, after it: lowering
 	 * the free clusters cluster by cluster would make an allocation that
-	 * reserves meanwhile see the delalloc clusters of this one twice, and
-	 * the rollback below frees them again.
+	 * reserves meanwhile see the delalloc clusters of this one twice.
+	 * Delalloc clusters are counted below, together with the release of
+	 * their reservation, or before the rollback frees them again.
 	 */
-	if (taken) {
-		if (is_dealloc)
-			ntfs_dec_free_clusters(vol, taken);
-		else
-			ntfs_take_reserved_clusters(vol, taken);
-	}
+	if (taken && !is_dealloc)
+		ntfs_take_reserved_clusters(vol, taken);
 	/* Add runlist terminator element. */
 	if (likely(rl)) {
 		rl[rlpos].vcn = rl[rlpos - 1].vcn + rl[rlpos - 1].length;
@@ -788,8 +785,8 @@ out:
 			err = -EIO;
 			goto out_restore;
 		}
-		if (is_dealloc == true)
-			ntfs_release_dirty_clusters(vol, rl->length);
+		if (is_dealloc)
+			ntfs_take_delalloc_clusters(vol, taken, rl->length);
 		ntfs_debug("Done.");
 		goto out_restore;
 	}
@@ -800,6 +797,8 @@ out:
 	if (rl) {
 		int err2;
 
+		if (is_dealloc && taken)
+			ntfs_dec_free_clusters(vol, taken);
 		if (err == -ENOSPC)
 			ntfs_debug("Not enough space to complete allocation, err -ENOSPC, first free lcn 0x%llx, could allocate up to 0x%llx clusters.",
 					rl[0].lcn, count - clusters);

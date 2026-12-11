@@ -335,6 +335,22 @@ static inline void ntfs_take_reserved_clusters(struct ntfs_volume *vol,
 	spin_unlock(&vol->cluster_count_lock);
 }
 
+/*
+ * Allocate @taken clusters for delalloc runs that reserved @reserved: the
+ * clusters stop being free and the reservation is dropped in one step.
+ */
+static inline void ntfs_take_delalloc_clusters(struct ntfs_volume *vol,
+					       s64 taken, s64 reserved)
+{
+	spin_lock(&vol->cluster_count_lock);
+	atomic64_sub(taken, &vol->free_clusters);
+	if (atomic64_read(&vol->dirty_clusters) < reserved)
+		atomic64_set(&vol->dirty_clusters, 0);
+	else
+		atomic64_sub(reserved, &vol->dirty_clusters);
+	spin_unlock(&vol->cluster_count_lock);
+}
+
 s64 ntfs_reserve_clusters(struct ntfs_volume *vol, s64 nr_clusters,
 			  bool partial);
 s64 get_nr_free_clusters(struct ntfs_volume *vol);
