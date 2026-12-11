@@ -495,15 +495,13 @@ int ntfs_dio_zero_range(struct inode *inode, loff_t offset, loff_t length)
  * zeroed first are dirty), so the zeroing must not depend on the mapping
  * staying delalloc: iomap_zero_range() zeroes delalloc and mapped ranges
  * alike.  The caller holds the invalidate lock, which keeps page faults
- * from putting data into the cluster meanwhile.
+ * from putting data into the cluster meanwhile.  A fatal signal must not
+ * stop the zeroing part way: the cluster would stay delalloc with only its
+ * first folios zeroed, and a later write into it would not zero the rest.
  */
 static int ntfs_zero_range(struct inode *inode, loff_t offset, loff_t length)
 {
-	lockdep_assert_held_write(&inode->i_mapping->invalidate_lock);
-
-	return iomap_zero_range(inode, offset, length, NULL,
-				ntfs_seek_iomap_next, &ntfs_iomap_folio_ops,
-				NULL);
+	return ntfs_zero_range_unkillable(inode, offset, length);
 }
 
 static void __ntfs_write_delalloc_release(struct inode *inode, loff_t pos,
@@ -685,9 +683,21 @@ remap_rl:
 
 			if (err) {
 				/*
-				 * Nothing will be copied: drop the delalloc
-				 * clusters that no zeroed folio covers.
+				 * Nothing will be copied.  The zeroing can
+				 * still fail part way (ENOMEM).  Drop the
+				 * folios it zeroed, which hold nothing but
+				 * zeroes of the former hole, so that no
+				 * delalloc cluster is left zeroed in part,
+				 * then drop the delalloc clusters.  A cluster
+				 * no larger than a page is zeroed in one
+				 * folio, whole or not at all.
 				 */
+				if (vol->cluster_size > PAGE_SIZE)
+					truncate_pagecache_range(inode,
+						round_down(offset,
+							   vol->cluster_size),
+						round_up(offset + iomap->length,
+							 vol->cluster_size) - 1);
 				__ntfs_write_delalloc_release(inode, offset,
 							      iomap->length, 0,
 							      IOMAP_WRITE,
