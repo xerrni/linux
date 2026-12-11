@@ -4504,10 +4504,10 @@ void ntfs_release_delalloc_evicted(struct ntfs_inode *ni)
  */
 void ntfs_attr_punch_delalloc(struct ntfs_inode *ni, s64 start_vcn, s64 len)
 {
-	struct runlist_element *rl, *punch_rl;
+	struct runlist_element *rl, *new_rl, *punch_rl;
 	s64 vcn = start_vcn, end_vcn = start_vcn + len, run_end;
 	size_t new_rl_count;
-	int rl_count, err;
+	int err;
 
 	lockdep_assert_held_write(&ni->runlist.lock);
 
@@ -4518,34 +4518,36 @@ void ntfs_attr_punch_delalloc(struct ntfs_inode *ni, s64 start_vcn, s64 len)
 		return;
 	}
 
-	while (vcn < end_vcn) {
-		rl = ntfs_rl_find_vcn_nolock(ni->runlist.rl, vcn);
-		if (!rl || !rl->length)
-			break;
+	rl = ntfs_rl_find_vcn_nolock(ni->runlist.rl, vcn);
+	while (vcn < end_vcn && rl && rl->length) {
 		run_end = min(rl->vcn + rl->length, end_vcn);
 		if (rl->lcn != LCN_DELALLOC) {
+			/* runs are contiguous: the next one starts at run_end */
 			vcn = run_end;
+			rl++;
 			continue;
 		}
 
-		for (rl = ni->runlist.rl, rl_count = 0; rl->length; rl++)
-			rl_count++;
-		rl = ntfs_rl_punch_hole(ni->runlist.rl, rl_count + 1, vcn,
-					run_end - vcn, &punch_rl, &new_rl_count);
-		if (IS_ERR(rl)) {
+		new_rl = ntfs_rl_punch_hole(ni->runlist.rl,
+					    (int)ni->runlist.count, vcn,
+					    run_end - vcn, &punch_rl,
+					    &new_rl_count);
+		if (IS_ERR(new_rl)) {
 			ntfs_error(ni->vol->sb,
 				   "Failed to drop delalloc run at vcn 0x%llx: %ld",
-				   vcn, PTR_ERR(rl));
+				   vcn, PTR_ERR(new_rl));
 			break;
 		}
 		kvfree(punch_rl);
-		ni->runlist.rl = rl;
+		ni->runlist.rl = new_rl;
 		ni->runlist.count = new_rl_count;
 
 		ntfs_release_dirty_clusters(ni->vol, run_end - vcn);
 		ni->i_dealloc_clusters -= min_t(s64, run_end - vcn,
 						ni->i_dealloc_clusters);
 		vcn = run_end;
+		/* the punch gave the runlist a new array */
+		rl = ntfs_rl_find_vcn_nolock(ni->runlist.rl, vcn);
 	}
 }
 
