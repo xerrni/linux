@@ -422,12 +422,7 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 st
 			need_writeback = 1;
 			ntfs_debug("*byte 0x%x, need_writeback is set.",
 					(unsigned int)*byte);
-			if (is_dealloc) {
-				ntfs_dec_free_clusters(vol, 1);
-			} else {
-				ntfs_take_reserved_clusters(vol, 1);
-				taken++;
-			}
+			taken++;
 			ntfs_set_lcn_empty_bits(vol, index, 1, 1);
 
 			/*
@@ -760,6 +755,18 @@ switch_to_data1_zone:		search_zone = 2;
 	ntfs_debug("After outer while loop.");
 out:
 	ntfs_debug("At out.");
+	/*
+	 * Count what the bitmap search took in one step, after it: lowering
+	 * the free clusters cluster by cluster would make an allocation that
+	 * reserves meanwhile see the delalloc clusters of this one twice, and
+	 * the rollback below frees them again.
+	 */
+	if (taken) {
+		if (is_dealloc)
+			ntfs_dec_free_clusters(vol, taken);
+		else
+			ntfs_take_reserved_clusters(vol, taken);
+	}
 	/* Add runlist terminator element. */
 	if (likely(rl)) {
 		rl[rlpos].vcn = rl[rlpos - 1].vcn + rl[rlpos - 1].length;
