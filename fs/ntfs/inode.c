@@ -3020,6 +3020,12 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 	 */
 	if (NInoAttr(ni) || ni->nr_extents == -1) {
 		NInoClearDirty(ni);
+		/* Except for clusters that fallocate() could not write. */
+		if (NInoRunlistDirty(ni)) {
+			err = ntfs_attr_sync_runlist(ni);
+			if (err)
+				goto err_out;
+		}
 		ntfs_debug("Done.");
 		return 0;
 	}
