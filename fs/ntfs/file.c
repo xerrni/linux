@@ -396,6 +396,10 @@ int ntfs_file_fsync(struct file *filp, loff_t start, loff_t end,
 		err = filemap_write_and_wait(attr_vi->i_mapping);
 		if (err && !ret)
 			ret = err;
+		/* Clusters that a failed fallocate() left out of the MFT. */
+		err = write_inode_now(attr_vi, 1);
+		if (err && !ret)
+			ret = err;
 		if (ntfs_inode_is_named_stream(NTFS_I(attr_vi))) {
 			err = ntfs_stream_put(attr_vi);
 			if (err && !ret)
