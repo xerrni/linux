@@ -4350,6 +4350,24 @@ int ntfs_attr_update_mapping_pairs(struct ntfs_inode *ni, s64 from_vcn)
 	return ntfs_attr_update_mapping_pairs_locked(ni, from_vcn, NULL);
 }
 
+/* Write the clusters that ntfs_attr_map_cluster() left for later. */
+int ntfs_attr_sync_runlist(struct ntfs_inode *ni)
+{
+	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
+	int err = 0;
+
+	mutex_lock_nested(&base_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
+	down_write(&ni->runlist.lock);
+	if (NInoRunlistDirty(ni)) {
+		err = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
+		if (!err)
+			NInoClearRunlistDirty(ni);
+	}
+	up_write(&ni->runlist.lock);
+	mutex_unlock(&base_ni->mrec_lock);
+	return err;
+}
+
 /*
  * ntfs_attr_make_resident - convert a non-resident to a resident attribute
  * @ni:		open ntfs attribute to make resident
@@ -4462,6 +4480,7 @@ static int ntfs_attr_make_resident(struct ntfs_inode *ni, struct ntfs_attr_searc
 	ni->runlist.rl = NULL;
 	ni->runlist.count = 0;
 	/* Update in-memory struct ntfs_attr. */
+	NInoClearRunlistDirty(ni);
 	NInoClearNonResident(ni);
 	NInoClearCompressed(ni);
 	ni->flags &= ~FILE_ATTR_COMPRESSED;
@@ -5951,6 +5970,7 @@ int ntfs_attr_rm(struct ntfs_inode *ni)
 				"Failed to free cluster allocation. Leaving inconstant metadata.\n");
 		}
 		ntfs_attr_put_search_ctx(ctx);
+		NInoClearRunlistDirty(ni);
 	}
 
 	/* Search for attribute extents and remove them all. */
@@ -6427,8 +6447,10 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 	vcn_uninit = min_t(s64, vcn_uninit, vcn_end);
 
 	/*
-	 * we have to allocate clusters for holes and delayed within initialized_size,
-	 * and zero out the clusters only for the holes.
+	 * Allocate clusters for the holes within initialized_size and zero
+	 * them.  They are zeroed before the runlist shows them, with the
+	 * runlist locked, so a large hole is filled in steps.  Delalloc runs
+	 * keep their reservation.
 	 */
 	vcn = vcn_start;
 	while (vcn < vcn_uninit) {
@@ -6460,21 +6482,12 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 						NTFS_INODE_MUTEX_NORMAL);
 				down_write(&ni->runlist.lock);
 				err = ntfs_attr_map_cluster(ni, vcn, &lcn, &alloc_cnt,
-							    try_alloc_cnt, &balloc, false, false,
-							    false);
+							    try_alloc_cnt, &balloc,
+							    false, false, true);
 				up_write(&ni->runlist.lock);
 				mutex_unlock(&base_ni->mrec_lock);
 				if (err)
 					goto out;
-
-				if (balloc) {
-					err = ntfs_dio_zero_range(VFS_I(ni),
-								  lcn << vol->cluster_size_bits,
-								  alloc_cnt <<
-								  vol->cluster_size_bits);
-					if (err)
-						goto out;
-				}
 
 				if (fatal_signal_pending(current))
 					goto signal_out;
@@ -6494,8 +6507,8 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 		mutex_lock_nested(&base_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
 		down_write(&ni->runlist.lock);
 		err = ntfs_attr_map_cluster(ni, vcn, &lcn, &alloc_cnt,
-					    try_alloc_cnt, &balloc, false, false,
-					    false);
+					    try_alloc_cnt, &balloc, false,
+					    false, false);
 		up_write(&ni->runlist.lock);
 		mutex_unlock(&base_ni->mrec_lock);
 		if (err || fatal_signal_pending(current))
@@ -6506,16 +6519,22 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 		cond_resched();
 	}
 
+	goto out;
+signal_out:
+	if (!err)
+		err = -EINTR;
+out:
+	/* Also after an error: the steps before it have added clusters. */
 	if (NInoRunlistDirty(ni)) {
-		mutex_lock_nested(&base_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-		down_write(&ni->runlist.lock);
-		err = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
-		if (err)
+		int err2 = ntfs_attr_sync_runlist(ni);
+
+		if (err2) {
 			ntfs_error(ni->vol->sb, "Updating mapping pairs failed");
-		else
-			NInoClearRunlistDirty(ni);
-		up_write(&ni->runlist.lock);
-		mutex_unlock(&base_ni->mrec_lock);
+			/* Writing the inode tries it again. */
+			mark_inode_dirty(VFS_I(ni));
+		}
+		if (!err)
+			err = err2;
 	}
 	return err;
 out_unmap:
@@ -6523,10 +6542,5 @@ out_unmap:
 		ntfs_attr_put_search_ctx(ctx);
 	unmap_mft_record(base_ni);
 	mutex_unlock(&base_ni->mrec_lock);
-out:
 	return err >= 0 ? 0 : err;
-signal_out:
-	if (!err)
-		err = -EINTR;
-	goto out;
 }
