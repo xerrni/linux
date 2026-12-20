@@ -1034,10 +1034,12 @@ mpa_err:
 				vol->cluster_size - 1) >>
 				vol->cluster_size_bits) - 1;
 		/*
-		 * A highest_vcn of zero means this is a single extent
-		 * attribute so simply terminate the runlist with LCN_ENOENT).
+		 * A highest_vcn of zero means that it is not set, or that this
+		 * extent has a single cluster.  More extents can follow in the
+		 * second case, and the allocated size tells.  Otherwise simply
+		 * terminate the runlist with LCN_ENOENT.
 		 */
-		if (deltaxcn) {
+		if (deltaxcn || (vcn == 1 && max_cluster > 0)) {
 			/*
 			 * If there is a difference between the highest_vcn and
 			 * the highest cluster, the runlist is either corrupt
