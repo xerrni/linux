@@ -12,6 +12,7 @@
 #include <linux/sched/mm.h>
 #include <linux/string.h>
 
+#include "collate.h"
 #include "dir.h"
 #include "mft.h"
 #include "ntfs.h"
@@ -675,7 +676,9 @@ static bool ntfs_readdir_copy(struct ntfs_volume *vol,
 		return false;
 	}
 
-	memcpy(&rn->key, fn, rn->key_length);
+	rn->key = *fn;
+	memcpy(rn->key.file_name, fn->file_name,
+	       fn->file_name_length * sizeof(__le16));
 	rn->pos = pos;
 	rn->ino = mft_no;
 	rn->name_len = len;
@@ -769,9 +772,10 @@ static int ntfs_ia_blocks_readahead(struct ntfs_inode *ia_ni, loff_t pos)
 /*
  * ntfs_readdir_fill - copy names of a directory to a buffer
  * @file:	open directory
- * @actor:	where to start, and the size of the user buffer if there is one
+ * @actor:	where to start
  * @buf:	buffer to copy to
- * @size:	size of @buf in bytes
+ * @size:	number of bytes of @buf to use
+ * @room:	room left in the user buffer, INT_MAX if not known
  * @readahead:	read ahead the rest of the index
  *
  * dir_emit() can fault on the user buffer. A fault takes the mmap_lock and,
@@ -785,7 +789,7 @@ static int ntfs_ia_blocks_readahead(struct ntfs_inode *ia_ni, loff_t pos)
  * where to continue after them, and whether that is the end of the directory.
  */
 static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
-			     u8 *buf, u32 size, bool readahead)
+			     u8 *buf, u32 size, int room, bool readahead)
 {
 	struct inode *vdir = file_inode(file);
 	struct super_block *sb = vdir->i_sb;
@@ -803,8 +807,6 @@ static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 	struct rb_root ra_root = RB_ROOT;
 	struct file_ra_state *ra;
 	unsigned int nofs_flags;
-	/* The room left in the user buffer. */
-	int room = actor->count > 0 ? actor->count : INT_MAX;
 	struct ntfs_readdir_name *rn;
 	bool full = false;
 
@@ -963,6 +965,21 @@ nextdir:
 		}
 
 		if (room < 0 || size - used < NTFS_READDIR_NAME_MAX) {
+			/*
+			 * In a damaged index this key may not sort after the
+			 * one that this buffer started from. Looking it up
+			 * would then return the same names again, forever.
+			 */
+			if (private->key &&
+			    ntfs_collate(vol, COLLATION_FILE_NAME, &next->key,
+					 le16_to_cpu(next->key_length),
+					 private->key,
+					 le16_to_cpu(private->key_length)) <= 0) {
+				ntfs_error(sb, "Index of directory inode %llu is not sorted.",
+					   ndir->mft_no);
+				err = -EIO;
+				goto out;
+			}
 			ntfs_readdir_save_key(private, &next->key.file_name,
 					      le16_to_cpu(next->key_length));
 			full = true;
@@ -1063,7 +1080,8 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 {
 	struct ntfs_inode *ndir = NTFS_I(file_inode(file));
 	struct ntfs_file_private *private;
-	u32 size = NTFS_READDIR_MAX_BUF;
+	const bool bounded = actor->count > 0;
+	u32 size = NTFS_READDIR_MAX_BUF, fill = NTFS_READDIR_MIN_BUF;
 	int err = 0, used, i;
 	bool first = true;
 	u8 *buf;
@@ -1096,21 +1114,28 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 		return 0;
 
 	/* A copied name is about four times as large as its struct dirent. */
-	if (actor->count > 0)
+	if (bounded) {
 		size = clamp(4ULL * actor->count, NTFS_READDIR_MIN_BUF,
 			     NTFS_READDIR_MAX_BUF);
+		fill = size;
+	}
 	buf = kvmalloc(size, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
-	/* Some callers call only once, so go on until @actor stops or the end. */
+	/*
+	 * Some callers call only once, so go on until @actor stops or the end.
+	 * Others stop early and do not say how much they take, so start small.
+	 */
 	do {
-		used = ntfs_readdir_fill(file, actor, buf, size, first);
+		used = ntfs_readdir_fill(file, actor, buf, fill,
+					 bounded ? actor->count : INT_MAX, first);
 		if (used < 0) {
 			err = used;
 			break;
 		}
 		first = false;
+		fill = min(2 * fill, size);
 		private = file->private_data;
 
 		for (i = 0; i < used; ) {
