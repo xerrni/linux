@@ -100,6 +100,12 @@ enum ntfs_inode_mutex_lock_class {
  *   write in progress that the write has not copied into the page cache yet;
  *   writeback does not allocate it.  Guarded by @size_lock.
  * @uncopied_end: end of that part; none when not above @uncopied_start.
+ * @partial_end: a delalloc cluster below this one may be neither written nor
+ *   zeroed in part, so writeback zeroes those that it allocates on disk.
+ *   Guarded by @size_lock.
+ * @zeroing_first: first cluster that a write into a hole zeroes, valid while
+ *   NInoDelallocZeroing() is set.  Guarded by the runlist lock.
+ * @zeroing_last: last such cluster.
  * @target: symlink buffer.
  * @linuxflags: Linux-specific file attributes loaded from the $LINUXFLAGS EA.
  */
@@ -153,6 +159,9 @@ struct ntfs_inode {
 	unsigned int alloc_seq;
 	loff_t uncopied_start;
 	loff_t uncopied_end;
+	s64 partial_end;
+	s64 zeroing_first;
+	s64 zeroing_last;
 	__le32 reparse_tag;
 	__le32 reparse_flags;
 	char *target;
@@ -192,6 +201,8 @@ struct ntfs_inode {
  * NI_RunlistDirty		runlist need to be updated.
  * NI_StreamUnlinked		Named stream is unlinked but still open.
  * NI_ExtendSys			Inode is a system file in $Extend.
+ * NI_DelallocZeroing		A buffered write zeroes the edges of its new
+ *				delalloc clusters.
  */
 enum {
 	NI_Dirty,
@@ -215,6 +226,7 @@ enum {
 	NI_RunlistDirty,
 	NI_StreamUnlinked,
 	NI_ExtendSys,
+	NI_DelallocZeroing,
 };
 
 /*
@@ -277,6 +289,7 @@ NINO_FNS(HasEA)
 NINO_FNS(RunlistDirty)
 NINO_FNS(StreamUnlinked)
 NINO_FNS(ExtendSys)
+NINO_FNS(DelallocZeroing)
 
 /*
  * The full structure containing a ntfs_inode and a vfs struct inode. Used for

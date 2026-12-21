@@ -32,6 +32,7 @@ struct ntfs_writeback_ctx {
 	pgoff_t dirty_end;
 };
 extern const struct iomap_write_ops ntfs_iomap_folio_ops;
+void ntfs_set_partial(struct ntfs_inode *ni, s64 end_vcn);
 ssize_t ntfs_file_buffered_write(struct kiocb *iocb, struct iov_iter *from);
 extern int ntfs_dio_zero_range(struct inode *inode, loff_t offset, loff_t length);
 int ntfs_zero_range_unkillable(struct inode *inode, loff_t pos, loff_t len);
