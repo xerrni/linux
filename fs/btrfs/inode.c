@@ -5488,8 +5488,10 @@ static int btrfs_setsize(struct inode *inode, struct iattr *attr)
 			down_write(&BTRFS_I(inode)->i_mmap_lock);
 			ret2 = btrfs_wait_ordered_range(BTRFS_I(inode), 0, (u64)-1);
 			if (ret2) {
+				/* The size stays at newsize. */
 				up_write(&BTRFS_I(inode)->i_mmap_lock);
-				return ret2;
+				ret = ret2;
+				goto flag;
 			}
 			filemap_invalidate_lock(inode->i_mapping);
 			folio = filemap_get_folio(inode->i_mapping,
@@ -5502,6 +5504,19 @@ static int btrfs_setsize(struct inode *inode, struct iattr *attr)
 			i_size_write(inode, BTRFS_I(inode)->disk_i_size);
 			filemap_invalidate_unlock(inode->i_mapping);
 			up_write(&BTRFS_I(inode)->i_mmap_lock);
+flag:
+			/*
+			 * If the size went down anyway, extents can be left past
+			 * it. Flag the inode like one with extents preallocated
+			 * past EOF, so that later writes and fsyncs look for
+			 * them. If btrfs_dirty_inode() fails, the flag is only
+			 * set in memory.
+			 */
+			if (i_size_read(inode) < oldsize &&
+			    !(BTRFS_I(inode)->flags & BTRFS_INODE_PREALLOC)) {
+				BTRFS_I(inode)->flags |= BTRFS_INODE_PREALLOC;
+				btrfs_dirty_inode(BTRFS_I(inode), true);
+			}
 		}
 	}
 
