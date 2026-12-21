@@ -5268,10 +5268,10 @@ static int maybe_insert_hole(struct btrfs_inode *inode,
 
 	/*
 	 * 1 - for the one we're dropping
-	 * 1 - for the one we're adding
+	 * 1 - for the one we're adding, without NO_HOLES
 	 * 1 - for updating the inode.
 	 */
-	trans = btrfs_start_transaction(root, 3);
+	trans = btrfs_start_transaction(root, no_holes ? 2 : 3);
 	if (IS_ERR(trans))
 		return PTR_ERR(trans);
 
@@ -5289,14 +5289,16 @@ static int maybe_insert_hole(struct btrfs_inode *inode,
 	if (!no_holes)
 		ret = btrfs_insert_hole_extent(trans, root, btrfs_ino(inode),
 					       offset, len);
+	if (!ret) {
+		btrfs_update_inode_bytes(inode, 0, drop_args.bytes_found);
+		ret = btrfs_update_inode(trans, inode);
+	}
 	if (unlikely(ret)) {
 		btrfs_abort_transaction(trans, ret);
-	} else {
-		btrfs_update_inode_bytes(inode, 0, drop_args.bytes_found);
-		btrfs_update_inode(trans, inode);
+		btrfs_end_transaction(trans);
+		return ret;
 	}
-	btrfs_end_transaction(trans);
-	return ret;
+	return btrfs_end_transaction(trans);
 }
 
 /*
