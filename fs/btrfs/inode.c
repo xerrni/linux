@@ -5502,6 +5502,17 @@ static int btrfs_setsize(struct inode *inode, struct iattr *attr)
 			i_size_write(inode, BTRFS_I(inode)->disk_i_size);
 			filemap_invalidate_unlock(inode->i_mapping);
 			up_write(&BTRFS_I(inode)->i_mmap_lock);
+
+			/*
+			 * If the size went down anyway, extents can be left past
+			 * it. Flag the inode like one with extents preallocated
+			 * past EOF, so that later writes and fsyncs look for
+			 * them. On an error the flag is only set in memory.
+			 */
+			if (i_size_read(inode) < oldsize) {
+				BTRFS_I(inode)->flags |= BTRFS_INODE_PREALLOC;
+				btrfs_dirty_inode(BTRFS_I(inode), true);
+			}
 		}
 	}
 
