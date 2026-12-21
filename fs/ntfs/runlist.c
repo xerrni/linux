@@ -1034,30 +1034,31 @@ mpa_err:
 				vol->cluster_size - 1) >>
 				vol->cluster_size_bits) - 1;
 		/*
-		 * A highest_vcn of zero means this is a single extent
-		 * attribute so simply terminate the runlist with LCN_ENOENT).
+		 * A highest_vcn of zero is right for an extent of one cluster.
+		 * With any other length it is not set: then this has to be the
+		 * only extent.
 		 */
-		if (deltaxcn) {
+		if (!deltaxcn && vcn != 1) {
+			if (unlikely(vcn - 1 != max_cluster))
+				goto mpa_err;
+		} else if (deltaxcn < max_cluster) {
 			/*
 			 * If there is a difference between the highest_vcn and
 			 * the highest cluster, the runlist is either corrupt
 			 * or, more likely, there are more extents following
 			 * this one.
 			 */
-			if (deltaxcn < max_cluster) {
-				ntfs_debug("More extents to follow; deltaxcn = 0x%llx, max_cluster = 0x%llx",
-						deltaxcn, max_cluster);
-				rl[rlpos].vcn = vcn;
-				vcn += rl[rlpos].length = max_cluster -
-						deltaxcn;
-				rl[rlpos].lcn = LCN_RL_NOT_MAPPED;
-				rlpos++;
-			} else if (unlikely(deltaxcn > max_cluster)) {
-				ntfs_error(vol->sb,
-					   "Corrupt attribute. deltaxcn = 0x%llx, max_cluster = 0x%llx",
-					   deltaxcn, max_cluster);
-				goto mpa_err;
-			}
+			ntfs_debug("More extents to follow; deltaxcn = 0x%llx, max_cluster = 0x%llx",
+					deltaxcn, max_cluster);
+			rl[rlpos].vcn = vcn;
+			vcn += rl[rlpos].length = max_cluster - deltaxcn;
+			rl[rlpos].lcn = LCN_RL_NOT_MAPPED;
+			rlpos++;
+		} else if (unlikely(deltaxcn > max_cluster)) {
+			ntfs_error(vol->sb,
+				   "Corrupt attribute. deltaxcn = 0x%llx, max_cluster = 0x%llx",
+				   deltaxcn, max_cluster);
+			goto mpa_err;
 		}
 		rl[rlpos].lcn = LCN_ENOENT;
 	} else /* Not the base extent. There may be more extents to follow. */
