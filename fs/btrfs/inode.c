@@ -5468,7 +5468,7 @@ static int btrfs_setsize(struct inode *inode, struct iattr *attr)
 		inode_dio_wait(inode);
 
 		ret = btrfs_truncate(BTRFS_I(inode), oldsize);
-		if (ret && inode->i_nlink) {
+		if (ret) {
 			loff_t start = round_down(newsize, PAGE_SIZE);
 			struct folio *folio;
 			int ret2;

@@ -601,8 +601,9 @@ search_again:
 				btrfs_truncate_item(trans, path, size, 1);
 			} else if (!del_item) {
 				/*
-				 * We have to bail so the last_size is set to
-				 * just before this extent.
+				 * We have to bail, the caller truncates the
+				 * extent. last_size stays at the extent after
+				 * it, if there was one.
 				 */
 				ret = BTRFS_NEED_TRUNCATE_BLOCK;
 				break;
