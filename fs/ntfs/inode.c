@@ -2374,7 +2374,8 @@ int ntfs_read_inode_mount(struct inode *vi)
 		ntfs_error(sb, "$MFT/$DATA attribute not found. $MFT is corrupt. Run chkdsk.");
 		goto put_err_out;
 	}
-	if (highest_vcn && highest_vcn != last_vcn - 1) {
+	if ((highest_vcn && highest_vcn != last_vcn - 1) ||
+	    ntfs_rl_vcn_to_lcn(ni->runlist.rl, next_vcn) == LCN_RL_NOT_MAPPED) {
 		ntfs_error(sb, "Failed to load the complete runlist for $MFT/$DATA. Run chkdsk.");
 		ntfs_debug("highest_vcn = 0x%llx, last_vcn - 1 = 0x%llx",
 				(unsigned long long)highest_vcn,
