@@ -220,8 +220,7 @@ static bool __ntfs_iomap_valid(struct inode *inode, const struct iomap *iomap,
 	start = iomap->offset;
 	/*
 	 * Writeback may allocate the clusters this write has copied into
-	 * already; only those from the one the copy is in on matter.  While
-	 * the gap before the write is zeroed, the copy is not in this mapping.
+	 * already; only those from the one the copy is in on matter.
 	 */
 	if (copy) {
 		read_lock_irqsave(&ni->size_lock, flags);
