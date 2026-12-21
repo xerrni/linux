@@ -33,13 +33,26 @@ static void ntfs_set_uncopied(struct ntfs_inode *ni, loff_t start, loff_t end)
 }
 
 /*
+ * A delalloc cluster below @end_vcn may be neither written nor zeroed in part.
+ * Have writeback zero the delalloc clusters up to there on disk.
+ */
+void ntfs_set_partial(struct ntfs_inode *ni, s64 end_vcn)
+{
+	unsigned long flags;
+
+	write_lock_irqsave(&ni->size_lock, flags);
+	ni->partial_end = max(ni->partial_end, end_vcn);
+	write_unlock_irqrestore(&ni->size_lock, flags);
+}
+
+/*
  * Return where a writeback mapping from @offset may end, at most @end, so
  * that it allocates no cluster the buffered write in progress has not copied
  * into yet.  iomap dirties a folio before ->put_folio() moves uncopied_start
  * past it, so dirty folios can reach into such clusters: stop before the
  * cluster holding uncopied_start.  When the copy stopped, or is still going
- * on, inside that cluster, its blocks after the copy are clean but the
- * cluster is allocated whole: map it on its own, and set @zero when it is
+ * on, in that cluster, its blocks after the copy are clean but the cluster
+ * is allocated whole: map it on its own, and set @zero when it is
  * larger than a block and starts below initialized_size, so that it is zeroed
  * on disk before the runlist shows it.  With @dirty_end, a mapping from that
  * cluster on also stops after the dirty blocks iomap passed in (clusters
@@ -65,7 +78,7 @@ static loff_t ntfs_uncopied_limit(struct ntfs_inode *ni, loff_t offset,
 	}
 	if (dirty_end)
 		end = min(end, dirty_end);
-	if (ni->uncopied_start != cstart && offset < cstart + cs) {
+	if (offset < cstart + cs) {
 		end = min(end, cstart + cs);
 		if (cs > i_blocksize(VFS_I(ni)) &&
 		    cstart < ni->initialized_size)
@@ -512,8 +525,8 @@ static int ntfs_zero_range(struct inode *inode, loff_t offset, loff_t length)
  * That can still fail part way (ENOMEM).  When it fails below
  * initialized_size, drop the folios it zeroed, so that the cluster is not
  * left zeroed in part.  They hold nothing but zeroes of the former hole.
- * If writeback has allocated the cluster since, it found a folio there that
- * was not dirty and zeroed the cluster on disk, so nothing is lost either.
+ * If writeback has allocated the cluster since, it zeroed the cluster on disk
+ * (NInoDelallocZeroing()), so nothing is lost either.
  * Past initialized_size nothing has to be dropped: whoever raises that size
  * zeroes up to it.
  */
@@ -559,8 +572,10 @@ static int ntfs_write_simple_iomap_begin_non_resident(struct inode *inode, loff_
 	struct ntfs_volume *vol = ni->vol;
 	loff_t vcn_ofs, rl_length;
 	struct runlist_element *rl, *rlc;
-	bool is_retry = false;
+	bool is_retry = false, zero_first = false, zero_last = false;
+	bool zeroing = false;
 	int err = 0, map_err = 0;
+	unsigned long flags;
 	s64 vcn, lcn;
 	s64 max_clu_count =
 		ntfs_bytes_to_cluster(vol, round_up(length, vol->cluster_size));
@@ -674,6 +689,12 @@ remap_rl:
 
 			ni->runlist.rl = rl;
 			ni->runlist.count = new_rl_count;
+			/* No delalloc cluster is left that could be partial. */
+			if (!ni->i_dealloc_clusters) {
+				write_lock_irqsave(&ni->size_lock, flags);
+				ni->partial_end = 0;
+				write_unlock_irqrestore(&ni->size_lock, flags);
+			}
 			ni->i_dealloc_clusters += max_clu_count;
 		}
 		iomap->validity_cookie = ntfs_alloc_cookie(ni);
@@ -683,6 +704,27 @@ remap_rl:
 			iomap->length = rl_length - vcn_ofs;
 		else
 			iomap->length = length;
+		if (lcn <= LCN_HOLE) {
+			loff_t end = offset + length;
+
+			zero_first = vcn_ofs ||
+				(vol->cluster_size > iomap->length &&
+				 end < ni->initialized_size);
+			zero_last = max_clu_count > 1 &&
+				(iomap->length & vol->cluster_size_mask) &&
+				end < ni->initialized_size;
+			/*
+			 * Zeroing dirties a cluster larger than a page folio
+			 * by folio, and can fail in between.
+			 */
+			zeroing = (zero_first || zero_last) &&
+				vol->cluster_size > PAGE_SIZE;
+			if (zeroing) {
+				ni->zeroing_first = vcn;
+				ni->zeroing_last = vcn + max_clu_count - 1;
+				NInoSetDelallocZeroing(ni);
+			}
+		}
 		/* before writeback can see the new delalloc clusters */
 		ntfs_set_uncopied(ni, offset, offset + iomap->length);
 		up_write(&ni->runlist.lock);
@@ -690,8 +732,6 @@ remap_rl:
 
 		iomap->flags = 0;
 		if (lcn <= LCN_HOLE) {
-			loff_t end = offset + length;
-
 			/*
 			 * The whole mapping was a hole before this write.  Only
 			 * then are its delalloc clusters new: ->iomap_end()
@@ -699,15 +739,17 @@ remap_rl:
 			 */
 			iomap->flags |= IOMAP_F_NEW | NTFS_IOMAP_F_WAS_HOLE;
 
-			if (vcn_ofs || ((vol->cluster_size > iomap->length) &&
-					end < ni->initialized_size))
+			if (zero_first)
 				err = ntfs_zero_new_cluster(inode, vcn);
-			if (!err && max_clu_count > 1 &&
-			    (iomap->length & vol->cluster_size_mask &&
-			     end < ni->initialized_size))
+			if (!err && zero_last)
 				err = ntfs_zero_new_cluster(inode, vcn +
 							    max_clu_count - 1);
 
+			if (zeroing) {
+				if (err)
+					ntfs_set_partial(ni, vcn + max_clu_count);
+				NInoClearDelallocZeroing(ni);
+			}
 			if (err) {
 				/* Nothing will be copied. */
 				__ntfs_write_delalloc_release(inode, offset,
@@ -772,8 +814,9 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 			ntfs_base_inode(ni) : ni;
 	struct ntfs_volume *vol = ni->vol;
 	loff_t vcn_ofs, rl_length;
-	s64 vcn, end_vcn, start_lcn, lcn_count;
+	s64 vcn, end_vcn, start_lcn, lcn_count, partial_end;
 	bool balloc = false, update_mp, zero_new, dio_append = false;
+	unsigned long irqflags;
 	int err;
 	s64 max_clu_count =
 		ntfs_bytes_to_cluster(vol, round_up(length, vol->cluster_size));
@@ -854,12 +897,38 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 		    (offset + length) & vol->cluster_size_mask &&
 		    offset + length < round_up(ni->initialized_size, PAGE_SIZE))
 			zero_new = true;
+		if (NInoDelallocZeroing(ni) &&
+		    (in_range(ni->zeroing_first, vcn, max_clu_count) ||
+		     in_range(ni->zeroing_last, vcn, max_clu_count)))
+			zero_new = true;
+		/*
+		 * Last: a write that leaves a cluster partial sets this before
+		 * it clears the uncopied range or NInoDelallocZeroing().
+		 */
+		read_lock_irqsave(&ni->size_lock, irqflags);
+		partial_end = ni->partial_end;
+		read_unlock_irqrestore(&ni->size_lock, irqflags);
+		if (vcn < partial_end) {
+			max_clu_count = min(max_clu_count, partial_end - vcn);
+			zero_new = true;
+		}
 	}
 	err = ntfs_attr_map_cluster(ni, vcn, &start_lcn, &lcn_count,
 			max_clu_count, &balloc, update_mp,
 			ntfs_iomap_flags & (NTFS_IOMAP_FLAGS_WRITEBACK |
 					    NTFS_IOMAP_FLAGS_DIO) && !dio_append,
 			zero_new);
+	/*
+	 * iomap leaves the folio clean, while the cluster stays delalloc: a
+	 * later write to one block of it does not bring the others back.
+	 */
+	if (err && ntfs_iomap_flags & NTFS_IOMAP_FLAGS_WRITEBACK) {
+		loff_t end = round_up(offset + 1,
+				      mapping_max_folio_size(inode->i_mapping));
+
+		ntfs_set_partial(ni, ntfs_bytes_to_cluster(vol,
+					round_up(end, vol->cluster_size)));
+	}
 	up_write(&ni->runlist.lock);
 	mutex_unlock(&mrec_ni->mrec_lock);
 	if (err)
@@ -1175,6 +1244,7 @@ static void ntfs_write_delalloc_release(struct inode *inode, loff_t pos,
 					unsigned int flags, struct iomap *iomap)
 {
 	struct ntfs_volume *vol = NTFS_I(inode)->vol;
+	loff_t stop = pos + written;
 
 	filemap_invalidate_lock(inode->i_mapping);
 	/*
@@ -1196,12 +1266,25 @@ static void ntfs_write_delalloc_release(struct inode *inode, loff_t pos,
 				   "Failed to zero [%lld, %lld) of inode 0x%llx after a short write: %d",
 				   start, end, NTFS_I(inode)->mft_no, err);
 			NVolSetErrors(vol);
+			ntfs_set_partial(NTFS_I(inode),
+					 ntfs_bytes_to_cluster(vol, start) + 1);
 			/* the write returns the bytes copied; let fsync() see it */
 			mapping_set_error(inode->i_mapping, err);
 		}
 	}
 	__ntfs_write_delalloc_release(inode, pos, length, written, flags,
 				      iomap);
+	/*
+	 * A copy that stopped before the first byte of a cluster can still
+	 * have dirtied the folio there: iomap does so when the source page
+	 * went away after it was faulted in.  The cluster then stays delalloc
+	 * with only that folio dirty.
+	 */
+	if (vol->cluster_size > PAGE_SIZE &&
+	    !(stop & vol->cluster_size_mask) &&
+	    ntfs_pos_is_delalloc(inode, stop))
+		ntfs_set_partial(NTFS_I(inode),
+				 ntfs_bytes_to_cluster(vol, stop) + 1);
 	filemap_invalidate_unlock(inode->i_mapping);
 }
 
@@ -1343,8 +1426,10 @@ static loff_t ntfs_dirty_range_end(struct ntfs_writeback_ctx *ctx,
 	 * comes back here for a folio inside the range that was found dirty
 	 * then.  Look only past that range, or a file written into fragmented
 	 * free space is scanned once per extent.  A folio of the range that
-	 * is clean by now was written back or truncated, and a buffered write
-	 * that dirties it again is held off by ntfs_uncopied_limit().
+	 * is clean by now was written back or truncated.  A buffered write
+	 * that dirties it again is held off by ntfs_uncopied_limit(), and a
+	 * cluster it has not filled is zeroed (ntfs_set_partial() and
+	 * NInoDelallocZeroing()).
 	 */
 	if (folio->index >= ctx->dirty_index && index < ctx->dirty_end)
 		index = ctx->dirty_end;
