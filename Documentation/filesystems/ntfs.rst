@@ -258,3 +258,43 @@ FS_IOC_GETFSMAP reports the free and used space of the volume from $Bitmap
 (see include/uapi/linux/fsmap.h). NTFS keeps no reverse mapping, so used
 space has the owner FMR_OWN_UNKNOWN and free space FMR_OWN_FREE. No
 privileges are needed.
+
+Online defragmentation
+======================
+
+NTFS_IOC_MOVE_RANGE moves the data of a regular file to another place on the
+volume. A defragmenter picks the place from the free space map above and finds
+the extents of the file with FS_IOC_FIEMAP. ``struct ntfs_move_range`` in
+include/uapi/linux/ntfs.h names a range of the file and the offset on the volume
+to move it to, in bytes, as multiples of the cluster size. Contents, sizes and
+timestamps of the file stay the same.
+
+The whole range must have clusters: a hole or a delayed allocation in it is an
+error. The whole destination must be free. The destination may be in the MFT
+zone, which the driver itself uses for data when other space runs out.
+
+The range is moved in chunks of up to 16 MiB. The file is locked while a chunk is
+moved. After a crash, a file has all of the old or all of the new clusters of a
+chunk, and both hold its data. Clusters that no file uses can be left marked in
+use. The volume is then marked dirty, so that ntfsck or chkdsk frees them.
+
+The ioctl returns 0 when the whole range is at the destination. On an error,
+``moved`` tells how much of it is. Moving the same range to the same place again
+goes on from there. The errors are:
+
+=========== ====================================================================
+EPERM       The caller lacks CAP_SYS_ADMIN, or the file is a system file,
+            immutable or append-only.
+EINVAL      The arguments are not valid, the range goes past the allocated size,
+            or it has a hole or a delayed allocation.
+EOPNOTSUPP  The data is resident, compressed or encrypted.
+ETXTBSY     The file is an active swap file.
+EBUSY       Part of the destination is in use, or the mapping of the file kept
+            changing.
+ENOSPC      Delayed allocations need the free clusters, or the MFT record that
+            maps the range has no room for the new mapping. That happens when a
+            move splits a run of a very fragmented file. Moving more runs to one
+            place at once makes the mapping smaller instead.
+EROFS       The volume is mounted read-only.
+EINTR       The process was killed.
+=========== ====================================================================
