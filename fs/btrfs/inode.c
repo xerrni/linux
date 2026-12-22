@@ -534,7 +534,9 @@ static int insert_inline_extent(struct btrfs_trans_handle *trans,
 		i_size_write(&inode->vfs_inode, size);
 		i_size = size;
 	}
-	inode->disk_i_size = i_size;
+	/* If it is larger, a truncate still has to drop the extents past i_size. */
+	if (i_size > inode->disk_i_size)
+		inode->disk_i_size = i_size;
 
 	return 0;
 }
@@ -3323,7 +3325,7 @@ int btrfs_finish_one_ordered(struct btrfs_ordered_extent *ordered_extent)
 			goto out;
 		}
 
-		btrfs_inode_safe_disk_i_size_write(inode, 0);
+		btrfs_inode_raise_disk_i_size(inode);
 		ret = btrfs_update_inode_fallback(trans, inode);
 		if (unlikely(ret)) {
 			/* -ENOMEM or corruption */
@@ -3383,7 +3385,7 @@ int btrfs_finish_one_ordered(struct btrfs_ordered_extent *ordered_extent)
 				       EXTENT_DELALLOC_NEW | EXTENT_ADD_INODE_BYTES,
 				       &cached_state);
 
-	btrfs_inode_safe_disk_i_size_write(inode, 0);
+	btrfs_inode_raise_disk_i_size(inode);
 	ret = btrfs_update_inode_fallback(trans, inode);
 	if (unlikely(ret)) { /* -ENOMEM or corruption */
 		btrfs_abort_transaction(trans, ret);
@@ -5410,6 +5412,10 @@ static int btrfs_setsize(struct inode *inode, struct iattr *attr)
 	}
 
 	if (newsize > oldsize) {
+		ret = btrfs_finish_truncate(BTRFS_I(inode));
+		if (ret)
+			return ret;
+
 		/*
 		 * Don't do an expanding truncate while snapshotting is ongoing.
 		 * This is to ensure the snapshot captures a fully consistent
@@ -5460,21 +5466,13 @@ static int btrfs_setsize(struct inode *inode, struct iattr *attr)
 
 		inode_dio_wait(inode);
 
+		/*
+		 * If this fails, i_size stays at the new size. The page cache
+		 * past it is gone, and it can have been newer than the extents,
+		 * so the old size can't be restored. btrfs_finish_truncate()
+		 * drops the rest of the extents before the file grows again.
+		 */
 		ret = btrfs_truncate(BTRFS_I(inode), newsize == oldsize);
-		if (ret && inode->i_nlink) {
-			int ret2;
-
-			/*
-			 * Truncate failed, so fix up the in-memory size. We
-			 * adjusted disk_i_size down as we removed extents, so
-			 * wait for disk_i_size to be stable and then update the
-			 * in-memory size to match.
-			 */
-			ret2 = btrfs_wait_ordered_range(BTRFS_I(inode), 0, (u64)-1);
-			if (ret2)
-				return ret2;
-			i_size_write(inode, BTRFS_I(inode)->disk_i_size);
-		}
 	}
 
 	return ret;
@@ -7904,6 +7902,7 @@ static int btrfs_truncate(struct btrfs_inode *inode, bool skip_writeback)
 		.min_type = BTRFS_EXTENT_DATA_KEY,
 		.clear_extent_range = true,
 		.new_size = inode->vfs_inode.i_size,
+		.last_size = (u64)-1,
 	};
 	struct btrfs_root *root = inode->root;
 	struct btrfs_fs_info *fs_info = root->fs_info;
@@ -7961,10 +7960,7 @@ static int btrfs_truncate(struct btrfs_inode *inode, bool skip_writeback)
 	 * 1 for updating the inode.
 	 *
 	 * Like unlink, a truncate frees space, so do not enforce qgroup limits
-	 * and use the global reserve if needed. Failing here would leave the
-	 * file extent items past the new size in place, while btrfs_setsize()
-	 * resets i_size to a disk_i_size that the ordered extents we waited
-	 * for may have lowered to the new size.
+	 * and use the global reserve if needed.
 	 */
 	trans = btrfs_start_transaction_fallback_global_rsv(root, 2);
 	if (IS_ERR(trans)) {
@@ -8001,7 +7997,10 @@ static int btrfs_truncate(struct btrfs_inode *inode, bool skip_writeback)
 		ret = btrfs_truncate_inode_items(trans, root, &control);
 
 		inode_sub_bytes(&inode->vfs_inode, control.sub_bytes);
-		btrfs_inode_safe_disk_i_size_write(inode, control.last_size);
+		if (ret < 0)
+			btrfs_inode_lower_disk_i_size(inode, control.last_size);
+		else
+			btrfs_inode_safe_disk_i_size_write(inode, control.new_size);
 
 		btrfs_unlock_extent(&inode->io_tree, lock_start, (u64)-1, &cached_state);
 
@@ -8042,7 +8041,6 @@ static int btrfs_truncate(struct btrfs_inode *inode, bool skip_writeback)
 	 * be cut in place.
 	 */
 	if (ret == BTRFS_NEED_TRUNCATE_BLOCK) {
-		btrfs_inode_safe_disk_i_size_write(inode, 0);
 		rewrite_block = true;
 		ret = 0;
 	}
@@ -8090,6 +8088,19 @@ out:
 		btrfs_set_inode_full_sync(inode);
 
 	return ret;
+}
+
+/*
+ * Drop the extents that a failed truncate left past i_size, if there are any.
+ * Call this with the inode locked before the file grows, or their data shows up
+ * again, and before the inode is logged.
+ */
+int btrfs_finish_truncate(struct btrfs_inode *inode)
+{
+	if (!S_ISREG(inode->vfs_inode.i_mode) || !btrfs_inode_truncate_pending(inode))
+		return 0;
+
+	return btrfs_truncate(inode, false);
 }
 
 struct inode *btrfs_new_subvol_inode(const struct mnt_idmap *idmap,

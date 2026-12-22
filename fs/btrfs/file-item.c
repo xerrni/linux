@@ -43,16 +43,17 @@
  * Finally new_i_size should only be set in the case of truncate where we're not
  * ready to use i_size_read() as the limiter yet.
  */
-void btrfs_inode_safe_disk_i_size_write(struct btrfs_inode *inode, u64 new_i_size)
+static void set_disk_i_size(struct btrfs_inode *inode, u64 new_i_size)
 {
 	u64 start, end, i_size;
 	bool found;
 
-	spin_lock(&inode->lock);
+	lockdep_assert_held(&inode->lock);
+
 	i_size = new_i_size ?: i_size_read(&inode->vfs_inode);
 	if (!inode->file_extent_tree) {
 		inode->disk_i_size = i_size;
-		goto out_unlock;
+		return;
 	}
 
 	found = btrfs_find_contiguous_extent_bit(inode->file_extent_tree, 0, &start,
@@ -62,8 +63,49 @@ void btrfs_inode_safe_disk_i_size_write(struct btrfs_inode *inode, u64 new_i_siz
 	else
 		i_size = 0;
 	inode->disk_i_size = i_size;
-out_unlock:
+}
+
+void btrfs_inode_safe_disk_i_size_write(struct btrfs_inode *inode, u64 new_i_size)
+{
+	spin_lock(&inode->lock);
+	set_disk_i_size(inode, new_i_size);
 	spin_unlock(&inode->lock);
+}
+
+/*
+ * Set disk_i_size to i_size after an ordered extent completed, but do not lower
+ * it. If i_size is lower, a truncate still has to drop the extents past it.
+ */
+void btrfs_inode_raise_disk_i_size(struct btrfs_inode *inode)
+{
+	spin_lock(&inode->lock);
+	if (i_size_read(&inode->vfs_inode) >= inode->disk_i_size)
+		set_disk_i_size(inode, 0);
+	spin_unlock(&inode->lock);
+}
+
+/* Set disk_i_size to where an unfinished truncate got, but do not raise it. */
+void btrfs_inode_lower_disk_i_size(struct btrfs_inode *inode, u64 new_i_size)
+{
+	spin_lock(&inode->lock);
+	if (new_i_size < inode->disk_i_size)
+		set_disk_i_size(inode, new_i_size);
+	spin_unlock(&inode->lock);
+}
+
+/*
+ * Tell if a truncate has lowered i_size, but did not drop all extents past it.
+ * After a failed truncate this is so until btrfs_finish_truncate().
+ */
+bool btrfs_inode_truncate_pending(struct btrfs_inode *inode)
+{
+	bool ret;
+
+	spin_lock(&inode->lock);
+	ret = inode->disk_i_size > i_size_read(&inode->vfs_inode);
+	spin_unlock(&inode->lock);
+
+	return ret;
 }
 
 /*

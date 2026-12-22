@@ -35,7 +35,10 @@ struct btrfs_truncate_control {
 	/* OUT: the number of extents truncated. */
 	u64 extents_found;
 
-	/* OUT: the last size we truncated this inode to. */
+	/*
+	 * OUT: the last size we truncated this inode to. Not changed by an error
+	 * before the first item was truncated.
+	 */
 	u64 last_size;
 
 	/* OUT: the number of bytes to sub from this inode. */
