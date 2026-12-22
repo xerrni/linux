@@ -823,6 +823,26 @@ static int ntfs_ia_blocks_readahead(struct ntfs_inode *ia_ni, loff_t pos)
 #define NTFS_READDIR_MAX_BUF	SZ_32K
 
 /*
+ * Are there bytes for @nr entries in the index?  In a damaged one, several
+ * entries can point to the same block, and those in it as well.  The walk down
+ * all these ways takes hours, although the index is small.
+ */
+static bool ntfs_readdir_fits(struct ntfs_index_context *ictx, u64 nr)
+{
+	struct ntfs_inode *ndir = ictx->idx_ni;
+	loff_t size = ndir->vol->mft_record_size;
+
+	if (ictx->ia_ni)
+		size += i_size_read(VFS_I(ictx->ia_ni));
+	if (nr <= size / sizeof(struct index_entry_header))
+		return true;
+
+	ntfs_error(ndir->vol->sb, "Index of directory inode %llu is not a tree.",
+		   ndir->mft_no);
+	return false;
+}
+
+/*
  * ntfs_readdir_fill - copy names of a directory to a buffer
  * @file:	open directory
  * @actor:	where to start
@@ -864,6 +884,7 @@ static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 	unsigned int nofs_flags;
 	struct ntfs_readdir_name *rn;
 	bool full = false;
+	u64 nr = 0;
 
 	mutex_lock_nested(&ndir->mrec_lock, NTFS_INODE_MUTEX_PARENT);
 	/*
@@ -1003,6 +1024,10 @@ static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 		if (!next)
 			break;
 nextdir:
+		if (!ntfs_readdir_fits(ictx, ++nr)) {
+			err = -EIO;
+			goto out;
+		}
 		if (!ntfs_readdir_sorted(ndir, private,
 					 next->key.file_name.file_name,
 					 next->key.file_name.file_name_length))
