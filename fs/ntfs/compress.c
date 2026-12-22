@@ -1618,23 +1618,146 @@ out:
 	return err;
 }
 
+/* Unlock and release the pages of a compression block. */
+static void ntfs_cb_release_pages(struct page **pages, int nr, bool uptodate)
+{
+	struct folio *folio;
+	int i;
+
+	for (i = 0; i < nr; i++) {
+		folio = page_folio(pages[i]);
+		if (uptodate) {
+			folio_clear_dirty(folio);
+			folio_mark_uptodate(folio);
+		} else {
+			folio_clear_uptodate(folio);
+		}
+		folio_unlock(folio);
+		folio_put(folio);
+	}
+}
+
+/*
+ * Lock the pages of the compression block at @cb_pos.  Read them unless the
+ * caller fills them completely.
+ */
+static int ntfs_cb_lock_pages(struct ntfs_inode *ni, loff_t cb_pos,
+			      struct page **pages, int nr, bool read)
+{
+	struct address_space *mapping = VFS_I(ni)->i_mapping;
+	pgoff_t index = cb_pos >> PAGE_SHIFT;
+	struct folio *folio;
+	int i;
+
+	for (i = 0; i < nr; i++) {
+		if (read)
+			folio = read_mapping_folio(mapping, index + i, NULL);
+		else
+			folio = filemap_grab_folio(mapping, index + i);
+		if (IS_ERR(folio)) {
+			while (i--) {
+				folio_unlock(page_folio(pages[i]));
+				folio_put(page_folio(pages[i]));
+			}
+			return PTR_ERR(folio);
+		}
+		if (read)
+			folio_lock(folio);
+		pages[i] = folio_page(folio, 0);
+	}
+	return 0;
+}
+
+static int ntfs_cb_nr_pages(struct ntfs_inode *ni, loff_t cb_pos)
+{
+	return DIV_ROUND_UP(offset_in_page(cb_pos) +
+			    ni->itype.compressed.block_size, PAGE_SIZE);
+}
+
+/* Return 1 if [@start, @end) has clusters, 0 if not, or an error. */
+static int ntfs_range_has_clusters(struct ntfs_inode *ni, loff_t start,
+				   loff_t end)
+{
+	s64 vcn = ntfs_bytes_to_cluster(ni->vol, start);
+	s64 end_vcn = ntfs_bytes_to_cluster(ni->vol, end);
+	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
+	const struct runlist_element *rl;
+	int ret;
+
+	mutex_lock(&base_ni->mrec_lock);
+	down_write(&ni->runlist.lock);
+	ret = ntfs_attr_map_whole_runlist(ni);
+	for (rl = ni->runlist.rl; !ret && rl && rl->length && rl->vcn < end_vcn;
+	     rl++)
+		ret = rl->lcn >= 0 && rl->vcn + rl->length > vcn;
+	up_write(&ni->runlist.lock);
+	mutex_unlock(&base_ni->mrec_lock);
+	return ret;
+}
+
+/*
+ * A write at @pos raises the initialized size over the range before it.  What
+ * clusters have there past the old size is not data of the file: write the
+ * block that the old size is in again, with zeroes past it, and drop the
+ * blocks after that one.  The block of @pos is written whole anyway.
+ */
+static int ntfs_compress_zero_gap(struct ntfs_inode *ni, loff_t pos,
+				  struct page **pages,
+				  struct compress_context *ctx,
+				  struct ntfs_compress_workspace *ws)
+{
+	u32 cb_size = ni->itype.compressed.block_size;
+	loff_t start = round_down(ni->initialized_size, (loff_t)cb_size);
+	loff_t next = round_up(ni->initialized_size, (loff_t)cb_size);
+	loff_t end = round_down(pos, (loff_t)cb_size);
+	struct ntfs_volume *vol = ni->vol;
+	int nr, err;
+
+	if (start < next && next <= end) {
+		err = ntfs_range_has_clusters(ni, start, next);
+		if (err < 0)
+			return err;
+		if (err) {
+			nr = ntfs_cb_nr_pages(ni, start);
+			err = ntfs_cb_lock_pages(ni, start, pages, nr, true);
+			if (err)
+				return err;
+			err = ntfs_write_cb(ni, start, pages, nr,
+					    offset_in_page(start), ctx, ws);
+			ntfs_cb_release_pages(pages, nr, !err);
+			if (err)
+				return err;
+		}
+	}
+
+	if (next >= end)
+		return 0;
+	err = ntfs_range_has_clusters(ni, next, end);
+	if (err <= 0)
+		return err;
+	mutex_lock(&ntfs_base_inode(ni)->mrec_lock);
+	err = ntfs_non_resident_attr_punch_hole(ni,
+			ntfs_bytes_to_cluster(vol, next),
+			ntfs_bytes_to_cluster(vol, end - next));
+	mutex_unlock(&ntfs_base_inode(ni)->mrec_lock);
+	return err;
+}
+
 int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
 		struct iov_iter *from)
 {
 	struct ntfs_compress_workspace ws = {};
 	struct compress_context *ctx;
-	struct folio *folio;
 	struct page **pages = NULL, *page;
 	int pages_per_cb;
 	int cb_size = ni->itype.compressed.block_size, err = 0;
-	int i, ip;
+	int ip;
 	loff_t cb_off;
 	size_t written = 0;
 	bool short_copy = false;
-	struct address_space *mapping = VFS_I(ni)->i_mapping;
 
-	pages_per_cb = DIV_ROUND_UP(offset_in_page(pos & ~(cb_size - 1)) +
-			cb_size, PAGE_SIZE);
+	/* A block that is smaller than a page is always within one. */
+	pages_per_cb = DIV_ROUND_UP(cb_size, PAGE_SIZE);
 
 	pages = kmalloc_objs(struct page *, pages_per_cb, GFP_NOFS);
 	if (!pages)
@@ -1651,8 +1774,13 @@ int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
 		return err;
 	}
 
+	if (pos > ni->initialized_size) {
+		err = ntfs_compress_zero_gap(ni, pos, pages, ctx, &ws);
+		if (err)
+			goto out;
+	}
+
 	while (count) {
-		pgoff_t index;
 		size_t copied, bytes, done = 0;
 		unsigned int page_offset;
 		bool full_cb;
@@ -1665,8 +1793,7 @@ int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
 
 		cb_off = pos & ~(cb_size - 1);
 		page_offset = offset_in_page(cb_off);
-		pages_per_cb = DIV_ROUND_UP(page_offset + cb_size, PAGE_SIZE);
-		index = cb_off >> PAGE_SHIFT;
+		pages_per_cb = ntfs_cb_nr_pages(ni, cb_off);
 		full_cb = !off && bytes == cb_size && !page_offset &&
 				!(cb_size & (PAGE_SIZE - 1)) && !short_copy;
 
@@ -1675,24 +1802,9 @@ int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
 			goto out;
 		}
 
-		for (i = 0; i < pages_per_cb; i++) {
-			if (full_cb)
-				folio = filemap_grab_folio(mapping, index + i);
-			else
-				folio = read_mapping_folio(mapping, index + i, NULL);
-			if (IS_ERR(folio)) {
-				for (ip = 0; ip < i; ip++) {
-					folio_unlock(page_folio(pages[ip]));
-					folio_put(page_folio(pages[ip]));
-				}
-				err = PTR_ERR(folio);
-				goto out;
-			}
-
-			if (!full_cb)
-				folio_lock(folio);
-			pages[i] = folio_page(folio, 0);
-		}
+		err = ntfs_cb_lock_pages(ni, cb_off, pages, pages_per_cb, !full_cb);
+		if (err)
+			goto out;
 
 		WARN_ON(!bytes);
 		copied = 0;
@@ -1746,17 +1858,7 @@ int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
 
 release_pages:
 		iov_iter_revert(from, copied - done);
-		for (i = 0; i < pages_per_cb; i++) {
-			folio = page_folio(pages[i]);
-			if (!err) {
-				folio_clear_dirty(folio);
-				folio_mark_uptodate(folio);
-			} else {
-				folio_clear_uptodate(folio);
-			}
-			folio_unlock(folio);
-			folio_put(folio);
-		}
+		ntfs_cb_release_pages(pages, pages_per_cb, !err);
 
 		cond_resched();
 		/* Start over, and read the pages of a whole block this time. */
