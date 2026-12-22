@@ -255,6 +255,8 @@ int ntfs_force_shutdown(struct super_block *sb, u32 flags);
 long ntfs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
 struct fsmap_head;
 int ntfs_ioctl_getfsmap(struct super_block *sb, struct fsmap_head __user *uhead);
+struct ntfs_move_range;
+int ntfs_ioctl_move_range(struct file *filp, struct ntfs_move_range __user *arg);
 #ifdef CONFIG_COMPAT
 long ntfs_compat_ioctl(struct file *filp, unsigned int cmd,
 		unsigned long arg);
