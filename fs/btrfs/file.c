@@ -1061,6 +1061,16 @@ int btrfs_write_check(struct kiocb *iocb, size_t count)
 	    !(BTRFS_I(inode)->flags & (BTRFS_INODE_NODATACOW | BTRFS_INODE_PREALLOC)))
 		return -EAGAIN;
 
+	if (pos + count > i_size_read(inode)) {
+		if ((iocb->ki_flags & IOCB_NOWAIT) &&
+		    test_bit(BTRFS_INODE_TRUNCATE_PENDING,
+			     &BTRFS_I(inode)->runtime_flags))
+			return -EAGAIN;
+		ret = btrfs_finish_truncate(BTRFS_I(inode));
+		if (ret)
+			return ret;
+	}
+
 	ret = file_remove_privs(file);
 	if (ret)
 		return ret;
@@ -1477,6 +1487,17 @@ int btrfs_release_file(struct inode *inode, struct file *filp)
 	}
 
 	/*
+	 * Do not leave this to the eviction of the inode, which can happen in
+	 * memory reclaim and must not start a transaction there.
+	 */
+	if ((filp->f_mode & FMODE_WRITE) &&
+	    test_bit(BTRFS_INODE_TRUNCATE_PENDING, &BTRFS_I(inode)->runtime_flags)) {
+		btrfs_inode_lock(BTRFS_I(inode), 0);
+		btrfs_finish_truncate(BTRFS_I(inode));
+		btrfs_inode_unlock(BTRFS_I(inode), 0);
+	}
+
+	/*
 	 * Set by setattr when we are about to truncate a file from a non-zero
 	 * size to a zero size.  This tries to flush down new bytes that may
 	 * have been written if the application were using truncate to replace
@@ -1626,6 +1647,9 @@ int btrfs_sync_file(struct file *file, loff_t start, loff_t end, int datasync)
 	else
 		btrfs_inode_lock(inode, BTRFS_ILOCK_MMAP);
 
+	/* Do not log an inode that has extents past EOF. */
+	ret = btrfs_finish_truncate(inode);
+
 	/*
 	 * Before we acquired the inode's lock and the mmap lock, someone may
 	 * have dirtied more pages in the target range. We need to make sure
@@ -1644,7 +1668,8 @@ int btrfs_sync_file(struct file *file, loff_t start, loff_t end, int datasync)
 	 * So trigger writeback for any eventual new dirty pages and then we
 	 * wait for all ordered extents to complete below.
 	 */
-	ret = start_ordered_ops(inode, start, end);
+	if (!ret)
+		ret = start_ordered_ops(inode, start, end);
 	if (ret) {
 		if (skip_ilock)
 			up_write(&inode->i_mmap_lock);
@@ -3191,6 +3216,10 @@ static long btrfs_fallocate(struct file *file, int mode,
 
 	btrfs_inode_lock(BTRFS_I(inode), BTRFS_ILOCK_MMAP);
 
+	ret = btrfs_finish_truncate(BTRFS_I(inode));
+	if (ret)
+		goto out;
+
 	if (!(mode & FALLOC_FL_KEEP_SIZE) && offset + len > inode->i_size) {
 		ret = inode_newsize_ok(inode, offset + len);
 		if (ret)
@@ -3613,6 +3642,7 @@ static loff_t find_desired_extent(struct file *file, loff_t offset, int whence)
 	 */
 	if (whence == SEEK_HOLE &&
 	    !(inode->flags & BTRFS_INODE_PREALLOC) &&
+	    !test_bit(BTRFS_INODE_TRUNCATE_PENDING, &inode->runtime_flags) &&
 	    inode_get_bytes(&inode->vfs_inode) == i_size)
 		return i_size;
 
