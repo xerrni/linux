@@ -250,3 +250,11 @@ to enumerate streams. Stream names are encoded with
 the mounted NLS by default. Set NTFS_STREAM_FL_UTF16 to pass or receive
 raw UTF-16LE names. These ioctls transfer stream data directly and do not
 return a separate stream file descriptor.
+
+Free space map
+==============
+
+FS_IOC_GETFSMAP reports the free and used space of the volume from $Bitmap
+(see include/uapi/linux/fsmap.h). NTFS keeps no reverse mapping, so used
+space has the owner FMR_OWN_UNKNOWN and free space FMR_OWN_FREE. No
+privileges are needed.
