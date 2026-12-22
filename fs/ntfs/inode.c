@@ -560,6 +560,8 @@ void __ntfs_init_inode(struct super_block *sb, struct ntfs_inode *ni)
 	ni->alloc_seq = 0;
 	ni->uncopied_start = 0;
 	ni->uncopied_end = 0;
+	ni->unread_start = 0;
+	ni->unread_end = 0;
 }
 
 /*
@@ -2617,12 +2619,36 @@ int ntfs_show_options(struct seq_file *sf, struct dentry *root)
 /*
  * The caller must hold @vi's mapping invalidate lock.
  */
+void ntfs_set_unread(struct ntfs_inode *ni, loff_t start, loff_t end)
+{
+	unsigned long flags;
+
+	write_lock_irqsave(&ni->size_lock, flags);
+	ni->unread_start = start;
+	ni->unread_end = end;
+	write_unlock_irqrestore(&ni->size_lock, flags);
+}
+
+/* The write in progress has written [@pos, @end): reads can have it. */
+void ntfs_advance_unread(struct ntfs_inode *ni, loff_t pos, loff_t end)
+{
+	unsigned long flags;
+
+	end = round_up(end, i_blocksize(VFS_I(ni)));
+	write_lock_irqsave(&ni->size_lock, flags);
+	if (ni->unread_start < ni->unread_end &&
+	    pos <= ni->unread_start && ni->unread_start < end)
+		ni->unread_start = end;
+	write_unlock_irqrestore(&ni->size_lock, flags);
+}
+
 int __ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 				   const loff_t new_size)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
-	loff_t old_init_size, clear_size, zero_end;
+	loff_t old_init_size, clear_size, zero_end, tail;
+	u32 bs = i_blocksize(vi);
 	unsigned long flags;
 	int err = 0;
 
@@ -2659,7 +2685,7 @@ int __ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 		 * what the disk held there before.
 		 */
 		zero_end = round_up(old_init_size, ni->vol->cluster_size);
-		zero_end = max(offset, min(new_size, zero_end));
+		zero_end = min(new_size, round_up(max(offset, zero_end), bs));
 		if (old_init_size < zero_end) {
 			err = iomap_zero_range(vi, old_init_size,
 					       zero_end - old_init_size,
@@ -2668,11 +2694,30 @@ int __ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 			if (err)
 				goto out;
 		}
+		/*
+		 * Until the caller has written [zero_end, new_size), its
+		 * clusters can hold old data.  Zero a last partial block, and
+		 * have reads return zeroes for the whole blocks before it.
+		 * The write replaces those completely, so it does not matter
+		 * when a read misses what a mapping stored there meanwhile.
+		 */
+		tail = max(zero_end, round_down(new_size, bs));
+		if (tail < new_size) {
+			err = iomap_zero_range(vi, tail, new_size - tail, NULL,
+					       ntfs_seek_iomap_next,
+					       &ntfs_iomap_folio_ops, NULL);
+			if (err)
+				goto out;
+		}
+		if (offset < new_size)
+			ntfs_set_unread(ni, zero_end, tail);
 	}
 
 	mutex_lock(&mrec_ni->mrec_lock);
 	err = ntfs_attr_set_initialized_size(ni, new_size);
 	mutex_unlock(&mrec_ni->mrec_lock);
+	if (err && offset < new_size)
+		ntfs_set_unread(ni, 0, 0);
 out:
 	return err;
 }

@@ -778,6 +778,9 @@ static int ntfs_file_write_dio_end_io(struct kiocb *iocb, ssize_t size,
 		struct ntfs_inode *ni = NTFS_I(inode);
 		loff_t end = iocb->ki_pos + size;
 
+		/* Before iomap drops the zeroes that reads cached meanwhile. */
+		ntfs_advance_unread(ni, iocb->ki_pos, end);
+
 		/*
 		 * A direct append raises the sizes only now that its data is
 		 * on disk, see ntfs_file_write_iter().  It waits for its I/O,
@@ -1315,6 +1318,9 @@ out:
 	if (ret < count && ret != -EIOCBQUEUED)
 		ntfs_write_rollback(iocb, ret, pos, end, old_init_size,
 				    old_data_size, old_alloc_size);
+	/* The rollback has zeroed what the write did not reach. */
+	if (end > old_init_size)
+		ntfs_set_unread(ni, 0, 0);
 out_lock:
 	inode_unlock(vi);
 	if (ret > 0)
