@@ -262,9 +262,10 @@ privileges are needed.
 Online defragmentation
 ======================
 
-NTFS_IOC_MOVE_RANGE moves the data of a regular file to another place on the
-volume. A defragmenter picks the place from the free space map above and finds
-the extents of the file with FS_IOC_FIEMAP. ``struct ntfs_move_range`` in
+NTFS_IOC_MOVE_RANGE moves the data of a regular file, or of a named stream that
+is opened with ``streams_interface=windows``, to another place on the volume. A
+defragmenter picks the place from the free space map above and finds the extents
+of the file with FS_IOC_FIEMAP. ``struct ntfs_move_range`` in
 include/uapi/linux/ntfs.h names a range of the file and the offset on the volume
 to move it to, in bytes, as multiples of the cluster size. Contents, sizes and
 timestamps of the file stay the same.
@@ -289,6 +290,7 @@ EINVAL      The arguments are not valid, the range goes past the allocated size,
             or it has a hole or a delayed allocation.
 EOPNOTSUPP  The data is resident, compressed or encrypted.
 ETXTBSY     The file is an active swap file.
+ESTALE      The named stream was removed.
 EBUSY       Part of the destination is in use, or the mapping of the file kept
             changing.
 ENOSPC      Delayed allocations need the free clusters, or the MFT record that
