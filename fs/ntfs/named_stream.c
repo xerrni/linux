@@ -5,6 +5,7 @@
  * Copyright (c) 2026 LG Electronics Co., Ltd.
  */
 
+#include <linux/compat.h>
 #include <linux/file.h>
 #include <linux/namei.h>
 #include <linux/overflow.h>
@@ -61,7 +62,8 @@ int ntfs_check_stream_name(const __le16 *name, unsigned int name_len)
  * @vi: inode representing a named stream
  *
  * Synchronize ownership, mode, flags, timestamps, and generation with the
- * base inode. Stream size and allocation remain specific to the stream.
+ * base inode. Stream size and allocation remain specific to the stream, and so
+ * does being a swap file.
  */
 void ntfs_stream_inode_refresh(struct inode *vi)
 {
@@ -75,7 +77,7 @@ void ntfs_stream_inode_refresh(struct inode *vi)
 	vi->i_uid = base_vi->i_uid;
 	vi->i_gid = base_vi->i_gid;
 	vi->i_mode = (base_vi->i_mode & ~S_IFMT) | S_IFREG;
-	vi->i_flags = base_vi->i_flags;
+	inode_set_flags(vi, base_vi->i_flags, ~S_SWAPFILE);
 	inode_set_mtime_to_ts(vi, inode_get_mtime(base_vi));
 	inode_set_ctime_to_ts(vi, inode_get_ctime(base_vi));
 	inode_set_atime_to_ts(vi, inode_get_atime(base_vi));
@@ -1840,6 +1842,14 @@ out_free:
 	return ret;
 }
 
+static long ntfs_stream_file_ioctl(struct file *filp, unsigned int cmd,
+				   unsigned long arg)
+{
+	if (cmd == NTFS_IOC_MOVE_RANGE)
+		return ntfs_ioctl_move_range(filp, (void __user *)arg);
+	return -ENOTTY;
+}
+
 const struct file_operations ntfs_stream_file_ops = {
 	.llseek		= ntfs_file_llseek,
 	.read_iter	= ntfs_file_read_iter,
@@ -1851,6 +1861,8 @@ const struct file_operations ntfs_stream_file_ops = {
 	.release	= ntfs_stream_file_release,
 	.splice_read	= ntfs_file_splice_read,
 	.splice_write	= iter_file_splice_write,
+	.unlocked_ioctl	= ntfs_stream_file_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
 };
 
 const struct inode_operations ntfs_stream_inode_ops = {
