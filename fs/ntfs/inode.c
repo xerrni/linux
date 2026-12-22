@@ -562,6 +562,8 @@ void __ntfs_init_inode(struct super_block *sb, struct ntfs_inode *ni)
 	ni->uncopied_start = 0;
 	ni->uncopied_end = 0;
 	ni->copy_cookie = 0;
+	ni->partial_start = 0;
+	ni->partial_end = 0;
 }
 
 /*
