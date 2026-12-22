@@ -700,6 +700,7 @@ static bool ntfs_readdir_copy(struct ntfs_volume *vol,
  * @buf_size:	size of the buffer to start with
  * @end_in_iterate: the directory ended
  * @unsorted:	the index is damaged, continuing would repeat names
+ * @err:	error that ended the last ntfs_readdir_fill()
  * @key:	name that was returned last, of length 0 if there is none
  */
 struct ntfs_file_private {
@@ -708,6 +709,7 @@ struct ntfs_file_private {
 	u32 buf_size;
 	bool end_in_iterate;
 	bool unsorted;
+	int err;
 	struct file_name_attr key;
 };
 
@@ -837,7 +839,8 @@ static int ntfs_ia_blocks_readahead(struct ntfs_inode *ia_ni, loff_t pos)
  * Stop after the first name that does not fit in the user buffer.
  *
  * Return: the number of bytes copied, or -ENOMEM. The private data of @file says
- * the position after them, and whether that is the end of the directory.
+ * the position after them, whether that is the end of the directory, and the
+ * error that kept it from copying more, if any.
  */
 static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 			     u8 *buf, u32 size, int room, bool readahead)
@@ -901,7 +904,8 @@ static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 		if (!err || (next->flags & INDEX_ENTRY_END)) {
 			next = ntfs_index_next(next, ictx);
 			if (IS_ERR_OR_NULL(next)) {
-				err = next ? PTR_ERR(next) : -ENOENT;
+				err = PTR_ERR_OR_ZERO(next);
+				private->end_in_iterate = !next;
 				goto out;
 			}
 		}
@@ -929,12 +933,15 @@ static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 	}
 
 	/* Find the index root attribute in the mft record. */
-	if (ntfs_attr_lookup(AT_INDEX_ROOT, I30, 4, CASE_SENSITIVE, 0, NULL, 0,
-				ctx)) {
-		ntfs_error(sb, "Index root attribute missing in directory inode %llu",
-				ndir->mft_no);
+	err = ntfs_attr_lookup(AT_INDEX_ROOT, I30, 4, CASE_SENSITIVE, 0, NULL,
+			0, ctx);
+	if (err) {
+		if (err == -ENOENT) {
+			ntfs_error(sb, "Index root attribute missing in directory inode %llu",
+				   ndir->mft_no);
+			err = -EIO;
+		}
 		ntfs_attr_put_search_ctx(ctx);
-		err = -ENOMEM;
 		goto out;
 	}
 
@@ -1089,8 +1096,7 @@ out:
 		kfree(cnir);
 	}
 
-	if (err)
-		private->end_in_iterate = true;
+	private->err = err;
 	private->curr_pos = max(ie_pos, actor->pos);
 	ntfs_index_ctx_put(ictx);
 	kfree(nir);
@@ -1195,7 +1201,12 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 		actor->pos = private->curr_pos;
 		if (last)
 			ntfs_readdir_set_key(ndir, private, last);
-		if (private->end_in_iterate || private->unsorted)
+		/*
+		 * getdents() drops the error if it returned names. The next call
+		 * then starts after them and meets it again.
+		 */
+		err = private->err;
+		if (err || private->end_in_iterate || private->unsorted)
 			break;
 
 		/*
