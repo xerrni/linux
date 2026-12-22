@@ -766,6 +766,27 @@ inode_unlock:
 	return ret;
 }
 
+/*
+ * A store through a mapping can have written past the old end of file into its
+ * page.  Write that page back and drop it before the size covers those bytes,
+ * or they hide what a direct append has put on disk, and overwrite it later.
+ * The invalidate lock keeps ->page_mkwrite() out.
+ */
+static void ntfs_drop_eof_folio(struct inode *inode)
+{
+	struct address_space *mapping = inode->i_mapping;
+	loff_t size = i_size_read(inode);
+	loff_t start = round_down(size, PAGE_SIZE);
+
+	lockdep_assert_held_write(&mapping->invalidate_lock);
+	if (!filemap_range_has_page(mapping, start, size))
+		return;
+	unmap_mapping_range(mapping, start, PAGE_SIZE, 1);
+	if (!filemap_write_and_wait_range(mapping, start, size))
+		invalidate_inode_pages2_range(mapping, start >> PAGE_SHIFT,
+					      start >> PAGE_SHIFT);
+}
+
 static int ntfs_file_write_dio_end_io(struct kiocb *iocb, ssize_t size,
 		int error, unsigned int flags)
 {
@@ -777,6 +798,7 @@ static int ntfs_file_write_dio_end_io(struct kiocb *iocb, ssize_t size,
 	if (size) {
 		struct ntfs_inode *ni = NTFS_I(inode);
 		loff_t end = iocb->ki_pos + size, init_size;
+		bool append = i_size_read(inode) < end;
 		unsigned long flags;
 
 		read_lock_irqsave(&ni->size_lock, flags);
@@ -792,15 +814,23 @@ static int ntfs_file_write_dio_end_io(struct kiocb *iocb, ssize_t size,
 			int err;
 
 			lockdep_assert_held_write(&inode->i_rwsem);
+			if (append) {
+				filemap_invalidate_lock(inode->i_mapping);
+				ntfs_drop_eof_folio(inode);
+			}
 			mutex_lock(&mrec_ni->mrec_lock);
 			err = ntfs_attr_set_initialized_size(ni, end);
 			mutex_unlock(&mrec_ni->mrec_lock);
+			if (append) {
+				if (!err)
+					i_size_write(inode, end);
+				filemap_invalidate_unlock(inode->i_mapping);
+			}
 			if (err)
 				return err;
 		}
 
-		if (i_size_read(inode) < iocb->ki_pos + size) {
-			i_size_write(inode, iocb->ki_pos + size);
+		if (append) {
 			if (ntfs_inode_is_named_stream(NTFS_I(inode)))
 				mark_inode_dirty(VFS_I(
 					NTFS_I(inode)->ext.base_ntfs_ino));
