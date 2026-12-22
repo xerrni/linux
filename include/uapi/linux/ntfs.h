@@ -118,6 +118,30 @@ struct ntfs_list_streams {
 	__u8 buffer[];
 };
 
+/*
+ * Move a range of a file to another place on the volume.
+ *
+ * @start:	Start of the range in the file.
+ * @len:	Length of the range.  All of it must have clusters.
+ * @physical:	Where on the volume to move it.  All of that must be free.
+ * @moved:	How much of the range is at the new place(out), also when the
+ *		ioctl fails.
+ * @flags:	Must be zero.
+ * @reserved:	Must be zero.
+ *
+ * Offsets and lengths are in bytes, as in FS_IOC_FIEMAP and FS_IOC_GETFSMAP,
+ * and multiples of the cluster size.  Documentation/filesystems/ntfs.rst has
+ * the details and the errors.
+ */
+struct ntfs_move_range {
+	__aligned_u64 start;
+	__aligned_u64 len;
+	__aligned_u64 physical;
+	__aligned_u64 moved;
+	__u32 flags;
+	__u32 reserved[3];
+};
+
 #define NTFS_IOC_STREAM_READ \
 	_IOWR(NTFS_IOC_MAGIC, 1, struct ntfs_stream)
 #define NTFS_IOC_STREAM_WRITE \
@@ -126,5 +150,7 @@ struct ntfs_list_streams {
 	_IOWR(NTFS_IOC_MAGIC, 3, struct ntfs_stream)
 #define NTFS_IOC_LIST_STREAMS \
 	_IOWR(NTFS_IOC_MAGIC, 4, struct ntfs_list_streams)
+#define NTFS_IOC_MOVE_RANGE \
+	_IOWR(NTFS_IOC_MAGIC, 5, struct ntfs_move_range)
 
 #endif /* _UAPI_LINUX_NTFS_H */
