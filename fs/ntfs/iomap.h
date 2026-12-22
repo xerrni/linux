@@ -23,4 +23,5 @@ void ntfs_set_partial(struct ntfs_inode *ni, loff_t end);
 ssize_t ntfs_file_buffered_write(struct kiocb *iocb, struct iov_iter *from);
 extern int ntfs_dio_zero_range(struct inode *inode, loff_t offset, loff_t length);
 int ntfs_zero_range_unkillable(struct inode *inode, loff_t pos, loff_t len);
+bool ntfs_offset_is_allocated(struct ntfs_inode *ni, loff_t offset);
 #endif /* _LINUX_NTFS_IOMAP_H */

@@ -972,6 +972,19 @@ static const struct iomap_write_ops ntfs_resident_write_ops = {
 	.put_folio = ntfs_resident_write_put_folio,
 };
 
+bool ntfs_offset_is_allocated(struct ntfs_inode *ni, loff_t offset)
+{
+	struct runlist_element *rl;
+	bool ret;
+
+	down_read(&ni->runlist.lock);
+	rl = __ntfs_attr_find_vcn_nolock(&ni->runlist,
+					 ntfs_bytes_to_cluster(ni->vol, offset));
+	ret = !IS_ERR(rl) && rl->lcn >= 0;
+	up_read(&ni->runlist.lock);
+	return ret;
+}
+
 static int ntfs_write_iomap_begin_non_resident(struct inode *inode, loff_t offset,
 					       loff_t length, unsigned int flags,
 					       struct iomap *iomap, int ntfs_iomap_flags)
@@ -981,8 +994,13 @@ static int ntfs_write_iomap_begin_non_resident(struct inode *inode, loff_t offse
 			ntfs_base_inode(ni) : ni;
 
 	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_BEGIN) {
-		/* Otherwise, the write fills its clusters and zeroes nothing. */
-		bool lock = (offset | length) & ni->vol->cluster_size_mask;
+		/*
+		 * Otherwise, the write fills its clusters or overwrites allocated
+		 * ones, and zeroes nothing.  The mapping ends with the run, and
+		 * the inode lock keeps allocated clusters allocated.
+		 */
+		bool lock = (offset | length) & ni->vol->cluster_size_mask &&
+			    !ntfs_offset_is_allocated(ni, offset);
 		int err;
 
 		/*
