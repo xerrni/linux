@@ -8,6 +8,7 @@
  */
 
 #include <linux/blkdev.h>
+#include <linux/dirent.h>
 #include <linux/sched/mm.h>
 #include <linux/string.h>
 
@@ -597,96 +598,117 @@ dir_err_out:
 }
 
 /*
- * ntfs_filldir - ntfs specific filldir method
- * @vol:	current ntfs volume
- * @ndir:	ntfs inode of current directory
- * @ia_page:	page in which the index allocation buffer @ie is in resides
- * @ie:		current index entry
- * @name:	buffer to use for the converted name
- * @actor:	what to feed the entries to
- *
- * Convert the Unicode @name to the loaded NLS and pass it to the @filldir
- * callback.
- *
- * If @ia_page is not NULL it is the locked page containing the index
- * allocation block containing the index entry @ie.
- *
- * Note, we drop (and then reacquire) the page lock on @ia_page across the
- * @filldir() call otherwise we would deadlock with NFSd when it calls ->lookup
- * since ntfs_lookup() will lock the same page.  As an optimization, we do not
- * retake the lock if we are returning a non-zero value as ntfs_readdir()
- * would need to drop the lock immediately anyway.
+ * struct ntfs_readdir_name - a name that ntfs_readdir_copy() copied
+ * @pos:	position of the index entry in the directory
+ * @next_pos:	position of the entry after it
+ * @ino:	inode number
+ * @size:	size of this struct with both names
+ * @name_len:	length of the converted name in bytes
+ * @dt_type:	d_type of the inode, DT_UNKNOWN for a reparse point
+ * @uname_len:	length of @uname in Unicode characters
+ * @uname:	name in the index entry, followed by the converted name
  */
-static inline int ntfs_filldir(struct ntfs_volume *vol,
-		struct ntfs_inode *ndir, struct page *ia_page, struct index_entry *ie,
-		u8 *name, struct dir_context *actor)
-{
-	unsigned long mref;
-	int name_len;
-	unsigned int dt_type;
-	u8 name_type;
+struct ntfs_readdir_name {
+	loff_t pos;
+	loff_t next_pos;
+	unsigned long ino;
+	u16 size;
+	u16 name_len;
+	u8 dt_type;
+	u8 uname_len;
+	__le16 uname[];
+};
 
-	name_type = ie->key.file_name.file_name_type;
-	if (name_type == FILE_NAME_DOS) {
+/* The size of the largest struct ntfs_readdir_name. */
+#define NTFS_READDIR_NAME_MAX						\
+	ALIGN(sizeof(struct ntfs_readdir_name) +			\
+	      NTFS_MAX_NAME_LEN * sizeof(__le16) +			\
+	      NTFS_MAX_NAME_LEN * NLS_MAX_CHARSET_SIZE + 1,		\
+	      __alignof__(struct ntfs_readdir_name))
+
+/*
+ * ntfs_readdir_copy - copy what readdir needs of an index entry
+ * @vol:	current ntfs volume
+ * @ie:		index entry
+ * @pos:	position of @ie in the directory
+ * @rn:		where to copy to, NTFS_READDIR_NAME_MAX bytes
+ *
+ * Convert the Unicode name of @ie to the loaded NLS.
+ *
+ * Return: true, or false if readdir does not show @ie.
+ */
+static bool ntfs_readdir_copy(struct ntfs_volume *vol,
+			      const struct index_entry *ie, loff_t pos,
+			      struct ntfs_readdir_name *rn)
+{
+	const struct file_name_attr *fn = &ie->key.file_name;
+	u64 mft_no = MREF_LE(ie->data.dir.indexed_file);
+	u8 *name;
+	int len;
+
+	if (fn->file_name_type == FILE_NAME_DOS) {
 		ntfs_debug("Skipping DOS name space entry.");
-		return 0;
+		return false;
 	}
-	if (MREF_LE(ie->data.dir.indexed_file) == FILE_root) {
+	if (mft_no == FILE_root) {
 		ntfs_debug("Skipping root directory self reference entry.");
-		return 0;
+		return false;
 	}
-	if (MREF_LE(ie->data.dir.indexed_file) < FILE_first_user &&
-			!NVolShowSystemFiles(vol)) {
+	if (mft_no < FILE_first_user && !NVolShowSystemFiles(vol)) {
 		ntfs_debug("Skipping system file.");
-		return 0;
+		return false;
 	}
 	if (!NVolShowHiddenFiles(vol) &&
-	    (ie->key.file_name.file_attributes & FILE_ATTR_HIDDEN)) {
+	    (fn->file_attributes & FILE_ATTR_HIDDEN)) {
 		ntfs_debug("Skipping hidden file.");
-		return 0;
+		return false;
 	}
-	name_len = ntfs_ucstonls(vol, (__le16 *)&ie->key.file_name.file_name,
-			ie->key.file_name.file_name_length, &name,
-			NTFS_MAX_NAME_LEN * NLS_MAX_CHARSET_SIZE + 1);
-	if (name_len <= 0) {
+
+	name = (u8 *)&rn->uname[fn->file_name_length];
+	len = ntfs_ucstonls(vol, fn->file_name, fn->file_name_length, &name,
+			    NTFS_MAX_NAME_LEN * NLS_MAX_CHARSET_SIZE + 1);
+	if (len <= 0) {
 		ntfs_warning(vol->sb, "Skipping unrepresentable inode 0x%llx.",
-				(long long)MREF_LE(ie->data.dir.indexed_file));
-		return 0;
+			     mft_no);
+		return false;
 	}
 	if (NVolStreamsWindows(vol) && strchr((char *)name, ':')) {
 		ntfs_debug("Skipping file name containing a stream separator.");
-		return 0;
+		return false;
 	}
-	mref = MREF_LE(ie->data.dir.indexed_file);
-	if (ie->key.file_name.file_attributes & FILE_ATTR_REPARSE_POINT)
-		dt_type = ntfs_reparse_tag_dt_types(vol, mref);
-	else if (ie->key.file_name.file_attributes &
-			FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT)
-		dt_type = DT_DIR;
-	else
-		dt_type = DT_REG;
 
-	/*
-	 * Drop the page lock otherwise we deadlock with NFS when it calls
-	 * ->lookup since ntfs_lookup() will lock the same page.
-	 */
-	if (ia_page)
-		unlock_page(ia_page);
-	ntfs_debug("Calling filldir for %s with len %i, fpos 0x%llx, inode 0x%lx, DT_%s.",
-		name, name_len, actor->pos, mref, dt_type == DT_DIR ? "DIR" : "REG");
-	if (!dir_emit(actor, name, name_len, mref, dt_type))
-		return 1;
-	/* Relock the page but not if we are aborting ->readdir. */
-	if (ia_page)
-		lock_page(ia_page);
-	return 0;
+	memcpy(rn->uname, fn->file_name, fn->file_name_length * sizeof(__le16));
+	rn->uname_len = fn->file_name_length;
+	rn->pos = pos;
+	rn->next_pos = pos + le16_to_cpu(ie->length);
+	rn->ino = mft_no;
+	rn->name_len = len;
+	rn->size = ALIGN(name + len - (u8 *)rn, __alignof__(*rn));
+	if (fn->file_attributes & FILE_ATTR_REPARSE_POINT)
+		rn->dt_type = DT_UNKNOWN;
+	else if (fn->file_attributes & FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT)
+		rn->dt_type = DT_DIR;
+	else
+		rn->dt_type = DT_REG;
+	return true;
 }
 
+/*
+ * struct ntfs_file_private - where readdir continues in an open directory
+ * @curr_pos:	position that the rest is valid for, any other is a seek
+ * @key_pos:	position after the entry of @key
+ * @buf_size:	size of the buffer to start with
+ * @end_in_iterate: the directory ended
+ * @unsorted:	the index is damaged, continuing would repeat names
+ * @key:	name that was returned last, of length 0 if there is none
+ */
 struct ntfs_file_private {
-	void *key;
-	__le16 key_length;
-	bool end_in_iterate;
 	loff_t curr_pos;
+	loff_t key_pos;
+	u32 buf_size;
+	bool end_in_iterate;
+	bool unsorted;
+	struct file_name_attr key;
 };
 
 struct ntfs_index_ra {
@@ -718,6 +740,56 @@ static void ntfs_insert_rb(struct ntfs_index_ra *nir, struct rb_root *root)
 	rb_insert_color(&nir->rb_node, root);
 }
 
+/*
+ * Does @uname sort after the name that readdir returned last? A damaged index
+ * can be in any order. If readdir went on from a name that does not, it could
+ * return the same names again, forever.
+ */
+static bool ntfs_readdir_sorted(struct ntfs_inode *ndir,
+				struct ntfs_file_private *private,
+				const __le16 *uname, u8 uname_len)
+{
+	const struct file_name_attr *key = &private->key;
+	struct ntfs_volume *vol = ndir->vol;
+	int rc;
+
+	if (!key->file_name_length)
+		return true;
+
+	rc = ntfs_collate_names(key->file_name, key->file_name_length,
+				uname, uname_len, false,
+				IGNORE_CASE, vol->upcase, vol->upcase_len);
+	if (!rc)
+		rc = ntfs_collate_names(key->file_name, key->file_name_length,
+					uname, uname_len, false,
+					CASE_SENSITIVE, vol->upcase,
+					vol->upcase_len);
+	if (rc >= 0) {
+		ntfs_error(vol->sb, "Index of directory inode %llu is not sorted.",
+			   ndir->mft_no);
+		private->unsorted = true;
+	}
+	return rc < 0;
+}
+
+/*
+ * Remember that @rn was returned last. Looking up a file name only compares the
+ * names, so leave the rest of the key zero. A key in the POSIX namespace can
+ * have any character.
+ */
+static void ntfs_readdir_set_key(struct ntfs_inode *ndir,
+				 struct ntfs_file_private *private,
+				 const struct ntfs_readdir_name *rn)
+{
+	if (!ntfs_readdir_sorted(ndir, private, rn->uname, rn->uname_len))
+		return;
+	private->key.file_name_type = FILE_NAME_POSIX;
+	private->key.file_name_length = rn->uname_len;
+	memcpy(private->key.file_name, rn->uname,
+	       rn->uname_len * sizeof(__le16));
+	private->key_pos = rn->next_pos;
+}
+
 static int ntfs_ia_blocks_readahead(struct ntfs_inode *ia_ni, loff_t pos)
 {
 	unsigned long dir_start_index, dir_end_index;
@@ -745,7 +817,30 @@ static int ntfs_ia_blocks_readahead(struct ntfs_inode *ia_ni, loff_t pos)
 	return 0;
 }
 
-static int ntfs_readdir(struct file *file, struct dir_context *actor)
+#define NTFS_READDIR_MIN_BUF	SZ_8K
+#define NTFS_READDIR_MAX_BUF	SZ_32K
+
+/*
+ * ntfs_readdir_fill - copy names of a directory to a buffer
+ * @file:	open directory
+ * @actor:	where to start
+ * @buf:	buffer to copy to
+ * @size:	number of bytes of @buf to use
+ * @room:	room left in the user buffer, INT_MAX if not known
+ * @readahead:	read ahead the rest of the index
+ *
+ * dir_emit() can fault on the user buffer. A fault takes the mmap_lock and,
+ * when the buffer maps a file, the mrec_lock of that file, and both are taken
+ * before the mrec_lock of a directory elsewhere. So only copy the names under
+ * the mrec_lock, and let ntfs_readdir() emit them without it.
+ *
+ * Stop after the first name that does not fit in the user buffer.
+ *
+ * Return: the number of bytes copied, or -ENOMEM. The private data of @file says
+ * the position after them, and whether that is the end of the directory.
+ */
+static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
+			     u8 *buf, u32 size, int room, bool readahead)
 {
 	struct inode *vdir = file_inode(file);
 	struct super_block *sb = vdir->i_sb;
@@ -753,64 +848,29 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 	struct ntfs_volume *vol = NTFS_SB(sb);
 	struct ntfs_attr_search_ctx *ctx = NULL;
 	struct ntfs_index_context *ictx = NULL;
-	u8 *name;
 	struct index_root *ir;
 	struct index_entry *next = NULL;
-	struct ntfs_file_private *private = NULL;
-	int err = 0;
+	struct ntfs_file_private *private = file->private_data;
+	int err = 0, used = 0;
 	loff_t ie_pos = 2; /* initialize it with dot and dotdot size */
+	loff_t start_pos = actor->pos;
 	struct ntfs_index_ra *nir = NULL;
 	unsigned long index;
 	struct rb_root ra_root = RB_ROOT;
 	struct file_ra_state *ra;
 	unsigned int nofs_flags;
-
-	ntfs_debug("Entering for inode 0x%llx, fpos 0x%llx.",
-			ndir->mft_no, actor->pos);
-
-	if (file->private_data) {
-		private = file->private_data;
-
-		if (actor->pos != private->curr_pos) {
-			/*
-			 * If actor->pos is different from the previous passed
-			 * one, Discard the private->key and fill dirent buffer
-			 * with linear lookup.
-			 */
-			kfree(private->key);
-			private->key = NULL;
-			private->end_in_iterate = false;
-		} else if (private->end_in_iterate) {
-			kfree(private->key);
-			kfree(file->private_data);
-			file->private_data = NULL;
-			return 0;
-		}
-	}
-
-	/* Emulate . and .. for all directories. */
-	if (!dir_emit_dots(file, actor))
-		return 0;
-
-	/*
-	 * Allocate a buffer to store the current name being processed
-	 * converted to format determined by current NLS.
-	 */
-	name = kmalloc(NTFS_MAX_NAME_LEN * NLS_MAX_CHARSET_SIZE + 1, GFP_NOFS);
-	if (unlikely(!name))
-		return -ENOMEM;
+	struct ntfs_readdir_name *rn;
+	bool full = false;
 
 	mutex_lock_nested(&ndir->mrec_lock, NTFS_INODE_MUTEX_PARENT);
 	/*
 	 * Reclaim takes an mrec_lock when it evicts an inode whose mft record
 	 * is still dirty. Keep every allocation made under the lock out of the
-	 * filesystem, including those of the readahead below and of the page
-	 * faults when ntfs_filldir() copies names to the user buffer.
+	 * filesystem, including those of the readahead below.
 	 */
 	nofs_flags = memalloc_nofs_save();
 	ictx = ntfs_index_ctx_get(ndir, I30, 4);
 	if (!ictx) {
-		kfree(name);
 		memalloc_nofs_restore(nofs_flags);
 		mutex_unlock(&ndir->mrec_lock);
 		return -ENOMEM;
@@ -818,7 +878,6 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 
 	ra = kzalloc_obj(struct file_ra_state, GFP_NOFS);
 	if (!ra) {
-		kfree(name);
 		ntfs_index_ctx_put(ictx);
 		memalloc_nofs_restore(nofs_flags);
 		mutex_unlock(&ndir->mrec_lock);
@@ -826,52 +885,44 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 	}
 	file_ra_state_init(ra, vol->mft_ino->i_mapping);
 
-	if (private && private->key) {
+	if (private->key.file_name_length) {
 		/*
-		 * Find index witk private->key using ntfs_index_lookup()
-		 * instead of linear index lookup.
+		 * Go on after the name that was returned last. If it was
+		 * deleted, the lookup returns the entry that followed it, or
+		 * the end of an index block.
 		 */
-		err = ntfs_index_lookup(private->key,
-					le16_to_cpu(private->key_length),
+		err = ntfs_index_lookup(&private->key,
+					struct_size(&private->key, file_name,
+						    private->key.file_name_length),
 					ictx);
-		if (!err || err == -ENOENT) {
-			next = ictx->entry;
-			/*
-			 * If the entry was deleted after the previous call,
-			 * this is the one that followed it, or the end of
-			 * an index block.
-			 */
-			if (next->flags & INDEX_ENTRY_END) {
-				next = ntfs_index_next(next, ictx);
-				if (IS_ERR_OR_NULL(next)) {
-					err = next ? PTR_ERR(next) : -ENOENT;
-					goto out;
-				}
-			}
-			err = 0;
-			/*
-			 * Update ie_pos with private->curr_pos
-			 * to make next d_off of dirent correct.
-			 */
-			ie_pos = private->curr_pos;
-
-			if (actor->pos > vol->mft_record_size && ictx->ia_ni) {
-				err = ntfs_ia_blocks_readahead(ictx->ia_ni, actor->pos);
-				if (err)
-					goto out;
-			}
-
-			goto nextdir;
-		} else {
+		if (err && err != -ENOENT)
 			goto out;
+		next = ictx->entry;
+		if (!err || (next->flags & INDEX_ENTRY_END)) {
+			next = ntfs_index_next(next, ictx);
+			if (IS_ERR_OR_NULL(next)) {
+				err = next ? PTR_ERR(next) : -ENOENT;
+				goto out;
+			}
 		}
-	} else if (!private) {
-		private = kzalloc_obj(struct ntfs_file_private);
-		if (!private) {
-			err = -ENOMEM;
+		err = 0;
+		if (!ntfs_readdir_sorted(ndir, private,
+					 next->key.file_name.file_name,
+					 next->key.file_name.file_name_length))
 			goto out;
+
+		/* Show every entry from here on, whatever its position is. */
+		ie_pos = private->key_pos;
+		start_pos = 0;
+
+		if (readahead && actor->pos > vol->mft_record_size &&
+		    ictx->ia_ni) {
+			err = ntfs_ia_blocks_readahead(ictx->ia_ni, actor->pos);
+			if (err)
+				goto out;
 		}
-		file->private_data = private;
+
+		goto nextdir;
 	}
 
 	ctx = ntfs_attr_get_search_ctx(ndir, NULL);
@@ -951,12 +1002,10 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 		if (!next)
 			break;
 nextdir:
-		if (ie_pos < actor->pos) {
+		if (ie_pos < start_pos) {
 			ie_pos += le16_to_cpu(next->length);
 			continue;
 		}
-
-		actor->pos = ie_pos;
 
 		index = ntfs_mft_no_to_pidx(vol,
 				MREF_LE(next->data.dir.indexed_file));
@@ -1011,55 +1060,20 @@ nextdir:
 		}
 
 filldir:
-		/* Submit the name to the filldir callback. */
-		err = ntfs_filldir(vol, ndir, NULL, next, name, actor);
-		if (err) {
-			private = file->private_data;
-			/*
-			 * In a damaged index this key may not sort after the
-			 * one that this call started from. Looking it up would
-			 * then return the same names again, forever.
-			 */
-			if (private->key) {
-				int rc = ntfs_collate(vol, COLLATION_FILE_NAME,
-						      private->key,
-						      le16_to_cpu(private->key_length),
-						      &next->key,
-						      le16_to_cpu(next->key_length));
-
-				if (rc > 0 || (!rc && ie_pos > private->curr_pos)) {
-					ntfs_error(sb,
-						   "Index of directory inode %llu is not sorted.",
-						   ndir->mft_no);
-					err = 0;
-					break;
-				}
-			}
-			/*
-			 * Store index key value to file private_data to start
-			 * from current index offset on next round.
-			 */
-			kfree(private->key);
-			private->key = kmemdup(&next->key.file_name,
-					le16_to_cpu(next->key_length),
-					GFP_KERNEL);
-			if (!private->key) {
-				err = -ENOMEM;
-				goto out;
-			}
-
-			private->key_length = next->key_length;
-			break;
+		rn = (struct ntfs_readdir_name *)(buf + used);
+		if (ntfs_readdir_copy(vol, next, ie_pos, rn)) {
+			used += rn->size;
+			room -= ALIGN(offsetof(struct linux_dirent64, d_name) +
+				      rn->name_len + 1, sizeof(u64));
 		}
 		ie_pos += le16_to_cpu(next->length);
+		if (room < 0 || size - used < NTFS_READDIR_NAME_MAX) {
+			full = true;
+			break;
+		}
 	}
 
-	if (!err)
-		private->end_in_iterate = true;
-	else
-		err = 0;
-
-	private->curr_pos = actor->pos = ie_pos;
+	private->end_in_iterate = !full;
 out:
 	while (!RB_EMPTY_ROOT(&ra_root)) {
 		struct ntfs_index_ra *cnir;
@@ -1074,20 +1088,134 @@ out:
 		kfree(cnir);
 	}
 
-	if (err) {
-		if (private) {
-			private->curr_pos = actor->pos;
-			private->end_in_iterate = true;
-		}
-		err = 0;
-	}
+	if (err)
+		private->end_in_iterate = true;
+	private->curr_pos = max(ie_pos, actor->pos);
 	ntfs_index_ctx_put(ictx);
-	kfree(name);
 	kfree(nir);
 	kfree(ra);
 	memalloc_nofs_restore(nofs_flags);
 	mutex_unlock(&ndir->mrec_lock);
-	return err;
+	return used;
+}
+
+static int ntfs_readdir(struct file *file, struct dir_context *actor)
+{
+	struct ntfs_inode *ndir = NTFS_I(file_inode(file));
+	struct ntfs_file_private *private = file->private_data;
+	const bool bounded = actor->count > 0;
+	u32 size, max_size = NTFS_READDIR_MAX_BUF;
+	int err = 0, used, i;
+	struct ntfs_readdir_name *rn, *last;
+	bool first = true;
+	u8 *buf, *new_buf;
+
+	ntfs_debug("Entering for inode 0x%llx, fpos 0x%llx.",
+			ndir->mft_no, actor->pos);
+
+	if (private) {
+		if (actor->pos != private->curr_pos) {
+			/*
+			 * If actor->pos is different from the previous passed
+			 * one, Discard the private->key and fill dirent buffer
+			 * with linear lookup.
+			 */
+			private->key.file_name_length = 0;
+			private->end_in_iterate = false;
+			private->unsorted = false;
+		} else if (private->unsorted) {
+			return -EIO;
+		} else if (private->end_in_iterate) {
+			kfree(file->private_data);
+			file->private_data = NULL;
+			return 0;
+		}
+	}
+
+	/* Emulate . and .. for all directories. */
+	if (!dir_emit_dots(file, actor))
+		return 0;
+
+	if (!private) {
+		private = kzalloc_flex(*private, key.file_name, NTFS_MAX_NAME_LEN);
+		if (!private)
+			return -ENOMEM;
+		private->buf_size = NTFS_READDIR_MIN_BUF;
+		private->curr_pos = actor->pos;
+		file->private_data = private;
+	}
+
+	/* A copied name is up to three times as large as its struct dirent. */
+	if (bounded)
+		max_size = clamp(3ULL * actor->count + NTFS_READDIR_NAME_MAX,
+				 NTFS_READDIR_MIN_BUF, NTFS_READDIR_MAX_BUF);
+	size = min(private->buf_size, max_size);
+	buf = kmalloc(size, GFP_KERNEL);
+	if (!buf && size > NTFS_READDIR_MIN_BUF) {
+		size = NTFS_READDIR_MIN_BUF;
+		buf = kmalloc(size, GFP_KERNEL);
+	}
+	if (!buf)
+		return -ENOMEM;
+
+	/* Some callers call only once, so go on until @actor stops or the end. */
+	while (1) {
+		used = ntfs_readdir_fill(file, actor, buf, size,
+					 bounded ? actor->count : INT_MAX, first);
+		if (used < 0) {
+			err = used;
+			break;
+		}
+		first = false;
+
+		for (i = 0, last = NULL; i < used; i += rn->size, last = rn) {
+			rn = (void *)(buf + i);
+
+			/*
+			 * This needs the inode, whose eviction can take the
+			 * mrec_lock of the directory.  i_rwsem keeps the file
+			 * from being deleted.
+			 */
+			if (rn->dt_type == DT_UNKNOWN)
+				rn->dt_type = ntfs_reparse_tag_dt_types(ndir->vol,
+									rn->ino);
+
+			actor->pos = rn->pos;
+			if (!dir_emit(actor, (u8 *)&rn->uname[rn->uname_len],
+				      rn->name_len, rn->ino, rn->dt_type)) {
+				/* The next call goes on after the last name. */
+				private->curr_pos = rn->pos;
+				private->end_in_iterate = false;
+				if (last)
+					ntfs_readdir_set_key(ndir, private, last);
+				goto out;
+			}
+		}
+		actor->pos = private->curr_pos;
+		if (last)
+			ntfs_readdir_set_key(ndir, private, last);
+		if (private->end_in_iterate || private->unsorted)
+			break;
+
+		/*
+		 * Copy more at once from now on. A caller that does not say how
+		 * much it takes may stop early, so start small again for it.
+		 */
+		if (size < max_size) {
+			new_buf = kmalloc(min(2 * size, max_size), GFP_KERNEL |
+					  __GFP_NORETRY | __GFP_NOWARN);
+			if (new_buf) {
+				kfree(buf);
+				buf = new_buf;
+				size = min(2 * size, max_size);
+				if (bounded)
+					private->buf_size = size;
+			}
+		}
+	}
+out:
+	kfree(buf);
+	return private->unsorted ? -EIO : err;
 }
 
 int ntfs_check_empty_dir(struct ntfs_inode *ni, struct mft_record *ni_mrec)
@@ -1154,11 +1282,8 @@ static int ntfs_dir_open(struct inode *vi, struct file *filp)
 
 static int ntfs_dir_release(struct inode *vi, struct file *filp)
 {
-	if (filp->private_data) {
-		kfree(((struct ntfs_file_private *)filp->private_data)->key);
-		kfree(filp->private_data);
-		filp->private_data = NULL;
-	}
+	kfree(filp->private_data);
+	filp->private_data = NULL;
 	return 0;
 }
 
