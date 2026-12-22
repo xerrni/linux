@@ -1844,6 +1844,9 @@ static int ntfs_attr_can_be_non_resident(const struct ntfs_volume *vol,
 {
 	struct attr_def *ad;
 
+	/* Whatever $AttrDef says: directory code reads it in the MFT record. */
+	if (type == AT_INDEX_ROOT)
+		return -EPERM;
 	/* Find the attribute definition record in $AttrDef. */
 	ad = ntfs_attr_find_in_attrdef(vol, type);
 	if (unlikely(!ad))
