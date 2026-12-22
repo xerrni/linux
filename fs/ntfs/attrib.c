@@ -4754,6 +4754,7 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni,
 		}
 
 		/* Deallocate all clusters starting with the first free one. */
+		ntfs_bump_alloc_seq(ni);
 		nr_freed_clusters = ntfs_cluster_free(ni, first_free_vcn, -1, ctx);
 		if (nr_freed_clusters < 0) {
 			ntfs_debug("Eeek! Freeing of clusters failed. Aborting...\n");
@@ -5139,6 +5140,7 @@ rollback:
 		down_write(&ni->runlist.lock);
 rollback_locked:
 	/* Free allocated clusters. */
+	ntfs_bump_alloc_seq(ni);
 	freed = ntfs_cluster_free(ni, ntfs_bytes_to_cluster(vol, org_alloc_size),
 				  -1, ctx);
 	if (freed < 0)
@@ -5848,7 +5850,7 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 	ni->runlist.rl = rl;
 	ni->runlist.count = new_rl_count;
 	/* Delalloc mappings of buffered writes in flight go stale. */
-	WRITE_ONCE(ni->alloc_seq, ni->alloc_seq + 1);
+	ntfs_bump_alloc_seq(ni);
 
 	if (!update_mp) {
 		u64 free = atomic64_read(&vol->free_clusters) * 100;
@@ -6148,6 +6150,7 @@ int ntfs_non_resident_attr_insert_range(struct ntfs_inode *ni, s64 start_vcn, s6
 		up_write(&ni->runlist.lock);
 		return ret;
 	}
+	ntfs_bump_alloc_seq(ni);
 	write_lock_irqsave(&ni->size_lock, flags);
 	if (ni->partial_end > ntfs_cluster_to_bytes(vol, start_vcn))
 		/* A shrink does not lower it, so it can be past the allocation. */
@@ -6232,6 +6235,7 @@ int ntfs_non_resident_attr_collapse_range(struct ntfs_inode *ni, s64 start_vcn, 
 	}
 	ni->runlist.rl = rl;
 	ni->runlist.count = new_rl_cnt;
+	ntfs_bump_alloc_seq(ni);
 	/* A failed writeback leaves delalloc runs behind. */
 	ntfs_release_delalloc_runs(ni, punch_rl, 0);
 	/* Those after the range move down, as low as its start. */
@@ -6336,6 +6340,7 @@ int ntfs_attr_replace_clusters(struct ntfs_inode *ni, s64 vcn, s64 len,
 		err = PTR_ERR(rl);
 		goto unlock;
 	}
+	ntfs_bump_alloc_seq(ni);
 	ni->runlist.rl = rl;
 	ni->runlist.count = new_count;
 
