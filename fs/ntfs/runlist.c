@@ -1005,8 +1005,12 @@ struct runlist_element *ntfs_mapping_pairs_decompress(const struct ntfs_volume *
 				goto err_out;
 			}
 
-			/* Enter the current lcn into the runlist element. */
-			rl[rlpos].lcn = lcn;
+			/*
+			 * Enter the current lcn into the runlist element.
+			 * On disk, -1 is a hole.  In memory it would be a
+			 * delalloc run with reserved clusters.
+			 */
+			rl[rlpos].lcn = lcn == -1 ? LCN_HOLE : lcn;
 		}
 		/* Get to the next runlist element, skipping zero-sized holes */
 		if (rl[rlpos].length)
