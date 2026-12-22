@@ -694,6 +694,7 @@ struct ntfs_file_private {
 	struct file_name_attr *key;		/* where the buffer starts */
 	struct file_name_attr *next_key;	/* where the next one starts */
 	bool end_in_iterate;
+	int err;
 	u32 buf_size;
 	loff_t curr_pos;
 };
@@ -836,7 +837,8 @@ static int ntfs_ia_blocks_readahead(struct ntfs_inode *ia_ni, loff_t pos)
  * Stop after the first name that does not fit in the user buffer.
  *
  * Return: the number of bytes copied, or -ENOMEM. The private data of @file says
- * where to continue after them, and whether that is the end of the directory.
+ * where to continue after them, whether that is the end of the listing, and the
+ * error that ended it, if any.
  */
 static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 			     u8 *buf, u32 size, int room, bool readahead)
@@ -902,7 +904,8 @@ static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 			if (next->flags & INDEX_ENTRY_END) {
 				next = ntfs_index_next(next, ictx);
 				if (IS_ERR_OR_NULL(next)) {
-					err = next ? PTR_ERR(next) : -ENOENT;
+					err = PTR_ERR_OR_ZERO(next);
+					private->end_in_iterate = true;
 					goto out;
 				}
 			}
@@ -939,7 +942,7 @@ static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 		ntfs_error(sb, "Index root attribute missing in directory inode %llu",
 				ndir->mft_no);
 		ntfs_attr_put_search_ctx(ctx);
-		err = -ENOMEM;
+		err = -EIO;
 		goto out;
 	}
 
@@ -1100,6 +1103,7 @@ out:
 		kfree(cnir);
 	}
 
+	private->err = err;
 	if (err) {
 		private->curr_pos = used ? ie_pos : actor->pos;
 		private->end_in_iterate = true;
@@ -1136,10 +1140,12 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 			private->key = NULL;
 			private->end_in_iterate = false;
 		} else if (private->end_in_iterate) {
+			/* getdents() drops an error if it returned names. */
+			err = private->err;
 			kfree(private->key);
 			kfree(file->private_data);
 			file->private_data = NULL;
-			return 0;
+			return err;
 		}
 	}
 
@@ -1200,6 +1206,10 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 					!ntfs_readdir_sorted(ndir, private->key,
 							     (void *)buf, rn->uname,
 							     rn->uname_len);
+				if (private->end_in_iterate) {
+					err = -EIO;
+					private->err = err;
+				}
 				kfree(private->next_key);
 				private->next_key = ntfs_readdir_key(rn->uname,
 								     rn->uname_len);
@@ -1210,8 +1220,10 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 		}
 		actor->pos = private->curr_pos;
 		ntfs_readdir_next_key(private);
-		if (private->end_in_iterate)
+		if (private->end_in_iterate) {
+			err = private->err;
 			break;
+		}
 
 		/*
 		 * Copy more at once from now on. A caller that does not say how
