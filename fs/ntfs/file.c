@@ -1706,6 +1706,8 @@ long ntfs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return ntfs_ioctl_stream_remove(filp, arg);
 	case NTFS_IOC_LIST_STREAMS:
 		return ntfs_ioctl_list_streams(filp, arg);
+	case NTFS_IOC_MOVE_RANGE:
+		return ntfs_ioctl_move_range(filp, (void __user *)arg);
 	default:
 		return -ENOTTY;
 	}
