@@ -862,6 +862,9 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 		    offset + length > init_size)
 			ntfs_set_partial(ni, init_size, init_size);
 	}
+	/* On an error @iomap keeps its old mapping, which must stay invalid. */
+	if (!err && ntfs_iomap_flags & NTFS_IOMAP_FLAGS_WRITEBACK)
+		iomap->validity_cookie = ntfs_alloc_cookie(ni);
 	up_write(&ni->runlist.lock);
 	mutex_unlock(&mrec_ni->mrec_lock);
 	if (err)
@@ -1297,11 +1300,32 @@ static int ntfs_dio_iomap_begin(struct inode *inode, loff_t offset,
 DEFINE_IOMAP_ITER_NEXT_END(ntfs_dio_iomap_next, ntfs_dio_iomap_begin,
 		ntfs_write_iomap_end);
 
+/*
+ * wpc->iomap can cover many folios, and its clusters can be freed or shifted
+ * (truncate, punch hole, collapse or insert range) before writeback gets to the
+ * last of them.  A write can also turn a hole into a delalloc run, which does
+ * not change the cookie, so a hole is always mapped again.
+ */
+static bool ntfs_writeback_iomap_valid(struct ntfs_inode *ni,
+				       const struct iomap *iomap, u64 offset)
+{
+	if (offset < iomap->offset || offset >= iomap->offset + iomap->length ||
+	    iomap->type == IOMAP_HOLE)
+		return false;
+	/*
+	 * A truncate into the middle of this folio unlocks it before it frees
+	 * the clusters past the new end.  If the file was extended again since,
+	 * and writeback saw the new i_size, it must see the new cookie too.
+	 */
+	smp_rmb();
+	return iomap->validity_cookie == ntfs_alloc_cookie(ni);
+}
+
 static ssize_t ntfs_writeback_range(struct iomap_writepage_ctx *wpc,
 		struct folio *folio, u64 offset, unsigned int len, u64 end_pos)
 {
-	if (offset < wpc->iomap.offset ||
-	    offset >= wpc->iomap.offset + wpc->iomap.length) {
+	if (!ntfs_writeback_iomap_valid(NTFS_I(wpc->inode), &wpc->iomap,
+					offset)) {
 		int error;
 
 		error = __ntfs_write_iomap_begin(wpc->inode, offset,
