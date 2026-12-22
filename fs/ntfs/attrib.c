@@ -6427,8 +6427,7 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 	 * Allocate clusters for the holes within initialized_size and zero
 	 * them.  They are zeroed before the runlist shows them, with the
 	 * runlist locked, so a large hole is filled in steps.  Delalloc runs
-	 * keep their reservation.  Writing the inode does not update the
-	 * mapping pairs of a named stream, so do that here at every step.
+	 * keep their reservation.
 	 */
 	vcn = vcn_start;
 	while (vcn < vcn_uninit) {
@@ -6461,7 +6460,7 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 				down_write(&ni->runlist.lock);
 				err = ntfs_attr_map_cluster(ni, vcn, &lcn, &alloc_cnt,
 							    min(try_alloc_cnt, zero_max),
-							    &balloc, NInoAttr(ni),
+							    &balloc, false,
 							    false, true);
 				up_write(&ni->runlist.lock);
 				mutex_unlock(&base_ni->mrec_lock);
@@ -6486,7 +6485,7 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 		mutex_lock_nested(&base_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
 		down_write(&ni->runlist.lock);
 		err = ntfs_attr_map_cluster(ni, vcn, &lcn, &alloc_cnt,
-					    try_alloc_cnt, &balloc, NInoAttr(ni),
+					    try_alloc_cnt, &balloc, false,
 					    false, false);
 		up_write(&ni->runlist.lock);
 		mutex_unlock(&base_ni->mrec_lock);
@@ -6498,16 +6497,29 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 		cond_resched();
 	}
 
+	goto out;
+signal_out:
+	if (!err)
+		err = -EINTR;
+out:
+	/*
+	 * Also after an error: writing the inode does not update the mapping
+	 * pairs of a named stream.
+	 */
 	if (NInoRunlistDirty(ni)) {
+		int err2;
+
 		mutex_lock_nested(&base_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
 		down_write(&ni->runlist.lock);
-		err = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
-		if (err)
+		err2 = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
+		if (err2)
 			ntfs_error(ni->vol->sb, "Updating mapping pairs failed");
 		else
 			NInoClearRunlistDirty(ni);
 		up_write(&ni->runlist.lock);
 		mutex_unlock(&base_ni->mrec_lock);
+		if (!err)
+			err = err2;
 	}
 	return err;
 out_unmap:
@@ -6515,10 +6527,5 @@ out_unmap:
 		ntfs_attr_put_search_ctx(ctx);
 	unmap_mft_record(base_ni);
 	mutex_unlock(&base_ni->mrec_lock);
-out:
 	return err >= 0 ? 0 : err;
-signal_out:
-	if (!err)
-		err = -EINTR;
-	goto out;
 }
