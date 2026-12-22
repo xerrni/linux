@@ -329,7 +329,9 @@ copy_inline_extent:
 			    btrfs_item_ptr_offset(path->nodes[0],
 						  path->slots[0]),
 			    size);
-	btrfs_update_inode_bytes(inode, datal, drop_args.bytes_found);
+	btrfs_update_inode_bytes(inode, btrfs_stack_file_extent_ram_bytes(
+					(struct btrfs_file_extent_item *)inline_data),
+				 drop_args.bytes_found);
 	btrfs_set_inode_full_sync(inode);
 	ret = btrfs_inode_set_file_extent_range(inode, 0, aligned_end);
 	if (unlikely(ret))
@@ -468,8 +470,12 @@ process_slot:
 			datao = btrfs_file_extent_offset(leaf, extent);
 			datal = btrfs_file_extent_num_bytes(leaf, extent);
 		} else if (type == BTRFS_FILE_EXTENT_INLINE) {
-			/* Take upper bound, may be compressed */
-			datal = btrfs_file_extent_ram_bytes(leaf, extent);
+			/*
+			 * Take upper bound, may be compressed. A truncate can
+			 * leave it longer than the file.
+			 */
+			datal = min_t(u64, btrfs_file_extent_ram_bytes(leaf, extent),
+				      i_size_read(&src->vfs_inode));
 		}
 
 		/*
