@@ -100,6 +100,10 @@ enum ntfs_inode_mutex_lock_class {
  *   write in progress that the write has not copied into the page cache yet;
  *   writeback does not allocate it.  Guarded by @size_lock.
  * @uncopied_end: end of that part; none when not above @uncopied_start.
+ * @unread_start: start of the part of a write in progress that is below
+ *   @initialized_size but not written yet.  Its clusters can hold old data, so
+ *   reads must return zeroes for it.  Guarded by @size_lock.
+ * @unread_end: end of that part; none when not above @unread_start.
  * @target: symlink buffer.
  * @linuxflags: Linux-specific file attributes loaded from the $LINUXFLAGS EA.
  */
@@ -153,6 +157,8 @@ struct ntfs_inode {
 	unsigned int alloc_seq;
 	loff_t uncopied_start;
 	loff_t uncopied_end;
+	loff_t unread_start;
+	loff_t unread_end;
 	__le32 reparse_tag;
 	__le32 reparse_flags;
 	char *target;
@@ -400,6 +406,8 @@ static inline void ntfs_commit_inode(struct inode *vi)
 int ntfs_inode_sync_filename(struct ntfs_inode *ni);
 int __ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 				   const loff_t new_size, const bool direct);
+void ntfs_set_unread(struct ntfs_inode *ni, loff_t start, loff_t end);
+void ntfs_advance_unread(struct ntfs_inode *ni, loff_t pos, loff_t end);
 int ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 		const loff_t new_size, const bool direct);
 void ntfs_set_vfs_operations(struct inode *inode, mode_t mode, dev_t dev);

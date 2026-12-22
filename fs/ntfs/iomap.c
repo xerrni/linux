@@ -136,6 +136,7 @@ static void ntfs_iomap_put_folio_non_resident(struct inode *inode, loff_t pos,
 		    pos <= ni->uncopied_start && ni->uncopied_start < pos + len)
 			ni->uncopied_start = pos + len;
 		write_unlock_irqrestore(&ni->size_lock, flags);
+		ntfs_advance_unread(ni, pos, pos + len);
 	}
 	folio_unlock(folio);
 	folio_put(folio);
@@ -308,6 +309,33 @@ out:
 }
 
 /*
+ * A write raises initialized_size before it writes.  Map what it has not
+ * written yet as unwritten, so that reads return zeroes instead of what the
+ * clusters held before.  The folio lock keeps a read and the copy of a buffered
+ * write apart, and a direct write drops what reads cached when it is done.
+ */
+static void ntfs_hide_unread(struct ntfs_inode *ni, struct iomap *iomap)
+{
+	loff_t start, end;
+	unsigned long flags;
+
+	read_lock_irqsave(&ni->size_lock, flags);
+	start = ni->unread_start;
+	end = ni->unread_end;
+	read_unlock_irqrestore(&ni->size_lock, flags);
+
+	if (start >= end || iomap->offset >= end ||
+	    iomap->offset + iomap->length <= start)
+		return;
+	if (iomap->offset < start) {
+		iomap->length = start - iomap->offset;
+		return;
+	}
+	iomap->type = IOMAP_UNWRITTEN;
+	iomap->length = min_t(u64, iomap->length, end - iomap->offset);
+}
+
+/*
  * ntfs_read_iomap_begin_non_resident - map non-resident NTFS file data
  * @inode:		inode to map
  * @offset:		file offset to map
@@ -432,6 +460,8 @@ static int ntfs_read_iomap_begin_non_resident(struct inode *inode, loff_t offset
 		iomap->length = round_up(ni->initialized_size, 1 << inode->i_blkbits) -
 			iomap->offset;
 	}
+	if (need_unwritten && iomap->type == IOMAP_MAPPED)
+		ntfs_hide_unread(ni, iomap);
 	iomap->flags |= IOMAP_F_MERGED;
 
 	return 0;
