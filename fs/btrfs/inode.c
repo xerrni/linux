@@ -5386,6 +5386,39 @@ next:
 	return ret;
 }
 
+/*
+ * A compressed inline extent can not be cut in place: btrfs_truncate() has to
+ * zero its block and write it again, which needs a reservation that can fail,
+ * for example at the qgroup limit.  By then the size has changed.  So do it
+ * here, before anything has.  The writeback that btrfs_truncate() waits for
+ * replaces the extent.
+ */
+static int btrfs_zero_compressed_inline(struct btrfs_inode *inode, u64 newsize)
+{
+	const u32 sectorsize = inode->root->fs_info->sectorsize;
+	struct extent_state *cached_state = NULL;
+	struct extent_map *em;
+	bool found = false;
+
+	if (newsize == 0 || newsize >= sectorsize)
+		return 0;
+
+	btrfs_lock_and_flush_ordered_range(inode, 0, sectorsize - 1, &cached_state);
+	em = btrfs_get_extent(inode, NULL, 0, sectorsize);
+	if (!IS_ERR(em)) {
+		found = em->disk_bytenr == EXTENT_MAP_INLINE &&
+			btrfs_extent_map_is_compressed(em);
+		btrfs_free_extent_map(em);
+	}
+	btrfs_unlock_extent(&inode->io_tree, 0, sectorsize - 1, &cached_state);
+	if (IS_ERR(em))
+		return PTR_ERR(em);
+	if (!found)
+		return 0;
+
+	return btrfs_truncate_block(inode, newsize, newsize, sectorsize - 1);
+}
+
 static int btrfs_setsize(struct inode *inode, struct iattr *attr)
 {
 	struct btrfs_root *root = BTRFS_I(inode)->root;
@@ -5443,6 +5476,12 @@ static int btrfs_setsize(struct inode *inode, struct iattr *attr)
 			ret = btrfs_wait_ordered_range(BTRFS_I(inode),
 					ALIGN(newsize, fs_info->sectorsize),
 					(u64)-1);
+			if (ret)
+				return ret;
+		}
+
+		if (newsize < oldsize) {
+			ret = btrfs_zero_compressed_inline(BTRFS_I(inode), newsize);
 			if (ret)
 				return ret;
 		}
