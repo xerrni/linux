@@ -26,6 +26,27 @@
 #define MAX_CSUM_ITEMS(r, size) (min_t(u32, __MAX_CSUM_ITEMS(r, size), \
 				       PAGE_SIZE))
 
+static void set_safe_disk_i_size(struct btrfs_inode *inode, u64 i_size)
+{
+	u64 start, end;
+	bool found;
+
+	lockdep_assert_held(&inode->lock);
+
+	if (!inode->file_extent_tree) {
+		inode->disk_i_size = i_size;
+		return;
+	}
+
+	found = btrfs_find_contiguous_extent_bit(inode->file_extent_tree, 0, &start,
+						 &end, EXTENT_DIRTY);
+	if (found && start == 0)
+		i_size = min(i_size, end + 1);
+	else
+		i_size = 0;
+	inode->disk_i_size = i_size;
+}
+
 /*
  * Set inode's size according to filesystem options.
  *
@@ -45,24 +66,28 @@
  */
 void btrfs_inode_safe_disk_i_size_write(struct btrfs_inode *inode, u64 new_i_size)
 {
-	u64 start, end, i_size;
-	bool found;
+	u64 i_size;
 
 	spin_lock(&inode->lock);
 	i_size = new_i_size ?: i_size_read(&inode->vfs_inode);
-	if (!inode->file_extent_tree) {
-		inode->disk_i_size = i_size;
-		goto out_unlock;
-	}
 
-	found = btrfs_find_contiguous_extent_bit(inode->file_extent_tree, 0, &start,
-						 &end, EXTENT_DIRTY);
-	if (found && start == 0)
-		i_size = min(i_size, end + 1);
-	else
-		i_size = 0;
-	inode->disk_i_size = i_size;
-out_unlock:
+	/* Pairs with the barrier in btrfs_setsize(). */
+	smp_rmb();
+	/*
+	 * Only btrfs_truncate() lowers it below the extents that it still has to
+	 * drop, not a write that completes meanwhile.
+	 */
+	if (new_i_size || i_size >= inode->disk_i_size ||
+	    !test_bit(BTRFS_INODE_TRUNCATE_PENDING, &inode->runtime_flags))
+		set_safe_disk_i_size(inode, i_size);
+	spin_unlock(&inode->lock);
+}
+
+/* The same for btrfs_truncate(), which has dropped the extents past @i_size. */
+void btrfs_inode_truncate_disk_i_size(struct btrfs_inode *inode, u64 i_size)
+{
+	spin_lock(&inode->lock);
+	set_safe_disk_i_size(inode, i_size);
 	spin_unlock(&inode->lock);
 }
 
