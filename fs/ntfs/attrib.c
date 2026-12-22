@@ -4554,7 +4554,8 @@ static struct runlist_element *ntfs_rl_run_to_hole(struct runlist *runlist,
  * Turn the LCN_DELALLOC parts of [@start_vcn, @start_vcn + @len) back into
  * holes and give back their reservation, when no dirty folio covers them and
  * writeback would never allocate them.  They are holes on disk, so the mapping
- * pairs need no update.
+ * pairs need no update.  Writeback zeroes the clusters of a run that cannot be
+ * dropped.
  *
  * The caller holds the mrec_lock of the base inode and the runlist lock for
  * writing.
@@ -4588,6 +4589,7 @@ void ntfs_attr_punch_delalloc(struct ntfs_inode *ni, s64 start_vcn, s64 len)
 				ntfs_error(ni->vol->sb,
 					   "Failed to drop delalloc run at vcn 0x%llx: %ld",
 					   vcn, PTR_ERR(new_rl));
+				ntfs_set_partial(ni, ntfs_cluster_to_bytes(ni->vol, run_end));
 				vcn = run_end;
 				rl++;
 				continue;
@@ -6112,6 +6114,7 @@ int ntfs_non_resident_attr_insert_range(struct ntfs_inode *ni, s64 start_vcn, s6
 	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
 	struct ntfs_volume *vol = ni->vol;
 	struct ntfs_attr_search_ctx *ctx;
+	unsigned long flags;
 	int ret;
 
 	if (ni->type != AT_DATA)
@@ -6127,6 +6130,12 @@ int ntfs_non_resident_attr_insert_range(struct ntfs_inode *ni, s64 start_vcn, s6
 		up_write(&ni->runlist.lock);
 		return ret;
 	}
+	write_lock_irqsave(&ni->size_lock, flags);
+	if (ni->partial_end > ntfs_cluster_to_bytes(vol, start_vcn))
+		/* A shrink does not lower it, so it can be past the allocation. */
+		ni->partial_end = min(ni->partial_end, ni->allocated_size) +
+				  ntfs_cluster_to_bytes(vol, len);
+	write_unlock_irqrestore(&ni->size_lock, flags);
 
 	ni->allocated_size += ntfs_cluster_to_bytes(vol, len);
 	ni->data_size += ntfs_cluster_to_bytes(vol, len);
