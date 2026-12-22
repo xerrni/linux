@@ -757,6 +757,29 @@ static int ntfs_ia_blocks_readahead(struct ntfs_inode *ia_ni, loff_t pos)
 }
 
 /*
+ * Are there bytes for @nr entries in the index?  In a damaged one, several
+ * entries can point to the same block, and those in it as well.  The walk down
+ * all these ways takes hours, although the index is small.
+ */
+static bool ntfs_readdir_fits(struct ntfs_index_context *ictx, u64 nr)
+{
+	struct ntfs_inode *ndir = ictx->idx_ni;
+	struct ntfs_volume *vol = ndir->vol;
+	u64 size = vol->mft_record_size;
+
+	/* The size of the index can be wrong, too. */
+	if (ictx->ia_ni)
+		size += min_t(u64, i_size_read(VFS_I(ictx->ia_ni)),
+			      ntfs_cluster_to_bytes(vol, vol->nr_clusters));
+	if (nr <= size / sizeof(struct index_entry_header))
+		return true;
+
+	ntfs_error(vol->sb, "Index of directory inode %llu is not a tree.",
+		   ndir->mft_no);
+	return false;
+}
+
+/*
  * ntfs_readdir_fill - copy index entries of a directory to a buffer
  * @file:	open directory
  * @actor:	position to start at
@@ -790,6 +813,7 @@ static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 	struct rb_root ra_root = RB_ROOT;
 	struct file_ra_state *ra;
 	unsigned int nofs_flags;
+	u64 nr = 0;
 
 	*used = 0;
 	mutex_lock_nested(&ndir->mrec_lock, NTFS_INODE_MUTEX_PARENT);
@@ -935,6 +959,10 @@ static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 		if (!next)
 			break;
 nextdir:
+		if (!ntfs_readdir_fits(ictx, ++nr)) {
+			err = -EIO;
+			goto out;
+		}
 		if (ie_pos < actor->pos) {
 			ie_pos += le16_to_cpu(next->length);
 			continue;
