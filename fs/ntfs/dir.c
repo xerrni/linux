@@ -9,6 +9,7 @@
 
 #include <linux/blkdev.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
 #include <linux/string.h>
 
 #include "collate.h"
@@ -689,6 +690,7 @@ static inline int ntfs_filldir(struct ntfs_volume *vol,
 
 struct ntfs_file_private {
 	bool end_in_iterate;
+	bool not_a_tree;
 	loff_t curr_pos;
 	u32 key_length;
 	struct file_name_attr key;
@@ -757,6 +759,25 @@ static int ntfs_ia_blocks_readahead(struct ntfs_inode *ia_ni, loff_t pos)
 }
 
 /*
+ * Are there bytes for @nr entries in the index?  In a damaged one, several
+ * entries can point to the same block, and those in it as well.  The walk down
+ * all these ways takes hours, although the index is small.
+ */
+static bool ntfs_readdir_fits(struct ntfs_index_context *ictx, u64 nr)
+{
+	struct ntfs_inode *ndir = ictx->idx_ni;
+	struct ntfs_volume *vol = ndir->vol;
+	u64 size = vol->mft_record_size;
+
+	/* The size of the index can be wrong, too, and that of the volume. */
+	if (ictx->ia_ni)
+		size += min3((u64)i_size_read(VFS_I(ictx->ia_ni)),
+			     (u64)ntfs_cluster_to_bytes(vol, vol->nr_clusters),
+			     (u64)bdev_nr_bytes(vol->sb->s_bdev));
+	return nr * offsetof(struct index_entry, key.file_name.file_name) <= size;
+}
+
+/*
  * ntfs_readdir_fill - copy index entries of a directory to a buffer
  * @file:	open directory
  * @actor:	position to start at
@@ -789,6 +810,7 @@ static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 	struct rb_root ra_root = RB_ROOT;
 	struct file_ra_state *ra;
 	unsigned int nofs_flags;
+	u64 nr = 0;
 
 	*used = 0;
 	mutex_lock_nested(&ndir->mrec_lock, NTFS_INODE_MUTEX_PARENT);
@@ -934,6 +956,19 @@ static int ntfs_readdir_fill(struct file *file, const struct dir_context *actor,
 		if (!next)
 			break;
 nextdir:
+		if (!ntfs_readdir_fits(ictx, ++nr)) {
+			if (!private->not_a_tree)
+				ntfs_error(sb, "Index of directory inode %llu is not a tree.",
+					   ndir->mft_no);
+			private->not_a_tree = true;
+			err = -EIO;
+			goto out;
+		}
+		cond_resched();
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
+			goto out;
+		}
 		if (ie_pos < actor->pos) {
 			ie_pos += le16_to_cpu(next->length);
 			continue;
@@ -1073,7 +1108,10 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 			 */
 			private->key_length = 0;
 			private->end_in_iterate = false;
+			private->not_a_tree = false;
 		} else if (private->end_in_iterate) {
+			if (private->not_a_tree)
+				return -EIO;
 			kfree(file->private_data);
 			file->private_data = NULL;
 			return 0;
@@ -1152,6 +1190,8 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 		/* The error is about an entry that was not reached yet. */
 		if (stop)
 			err = 0;
+		else if (private->end_in_iterate && private->not_a_tree)
+			err = -EIO;
 		/*
 		 * getdents() drops an error if it returned names. The next call
 		 * then starts after them and meets it again.
