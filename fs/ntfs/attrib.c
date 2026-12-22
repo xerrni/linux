@@ -4597,7 +4597,7 @@ void ntfs_attr_punch_delalloc(struct ntfs_inode *ni, s64 start_vcn, s64 len)
 				ntfs_error(ni->vol->sb,
 					   "Failed to drop delalloc run at vcn 0x%llx: %ld",
 					   vcn, PTR_ERR(new_rl));
-				ntfs_set_partial(ni, end_vcn);
+				ntfs_set_partial(ni, ntfs_cluster_to_bytes(ni->vol, end_vcn));
 				break;
 			}
 			kvfree(punch_rl);
@@ -6135,8 +6135,9 @@ int ntfs_non_resident_attr_insert_range(struct ntfs_inode *ni, s64 start_vcn, s6
 		up_write(&ni->runlist.lock);
 		return ret;
 	}
-	if (ni->partial_end > start_vcn)
-		ntfs_set_partial(ni, ni->partial_end + len);
+	if (ni->partial_end > ntfs_cluster_to_bytes(vol, start_vcn))
+		ntfs_set_partial(ni, ni->partial_end +
+				     ntfs_cluster_to_bytes(vol, len));
 
 	ni->allocated_size += ntfs_cluster_to_bytes(vol, len);
 	ni->data_size += ntfs_cluster_to_bytes(vol, len);
