@@ -18,6 +18,7 @@
 #include <linux/fileattr.h>
 #include <linux/file.h>
 #include <linux/filelock.h>
+#include <linux/fsmap.h>
 #include <linux/list.h>
 #include <linux/overflow.h>
 #include <linux/rmap.h>
@@ -1694,6 +1695,9 @@ long ntfs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return ntfs_ioctl_set_volume_label(filp, arg);
 	case FITRIM:
 		return ntfs_ioctl_fitrim(NTFS_SB(file_inode(filp)->i_sb), arg);
+	case FS_IOC_GETFSMAP:
+		return ntfs_ioctl_getfsmap(file_inode(filp)->i_sb,
+					   (void __user *)arg);
 	case NTFS_IOC_STREAM_READ:
 		return ntfs_ioctl_stream_read(filp, arg);
 	case NTFS_IOC_STREAM_WRITE:
