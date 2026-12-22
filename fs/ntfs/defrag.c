@@ -30,6 +30,7 @@
 #include "lcnalloc.h"
 #include "mft.h"
 #include "ntfs.h"
+#include "stream.h"
 
 /* The most that is moved while the file is locked. */
 #define NTFS_MOVE_CHUNK		SZ_16M
@@ -356,6 +357,8 @@ static int ntfs_move_check_inode(struct ntfs_inode *ni)
 	if (ni->type != AT_DATA || !NInoNonResident(ni) ||
 	    NInoCompressed(ni) || NInoEncrypted(ni) || NInoWofCompressed(ni))
 		return -EOPNOTSUPP;
+	if (ntfs_inode_is_named_stream(ni))
+		return ntfs_stream_validate_for_mutation(vi, false);
 	return 0;
 }
 
