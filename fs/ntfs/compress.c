@@ -1370,27 +1370,19 @@ static struct runlist_element *ntfs_cb_cluster_alloc(struct ntfs_volume *vol,
 
 	/*
 	 * The clusters reserved for the delayed allocation of other files are
-	 * not free.  The lock keeps the check and the reservation together.
+	 * not free.
 	 */
-	if (!NVolFreeClusterKnown(vol))
-		wait_event(vol->free_waitq, NVolFreeClusterKnown(vol));
-	down_write(&vol->lcnbmp_lock);
-	if (ntfs_available_clusters_count(vol, count) < count) {
-		up_write(&vol->lcnbmp_lock);
+	if (ntfs_reserve_clusters(vol, count, false) < 0) {
 		kvfree(rlc);
 		return ERR_PTR(-ENOSPC);
 	}
-	ntfs_hold_dirty_clusters(vol, count);
-	up_write(&vol->lcnbmp_lock);
 
 	while (got < count) {
 		/* This takes the clusters out of the reservation. */
 		rl = ntfs_cluster_alloc(vol, vcn + got, count - got, -1,
 					DATA_ZONE, false, true, true);
 		if (IS_ERR(rl)) {
-			down_write(&vol->lcnbmp_lock);
 			ntfs_release_dirty_clusters(vol, count - got);
-			up_write(&vol->lcnbmp_lock);
 			if (n && ntfs_cluster_free_from_rl(vol, rlc)) {
 				ntfs_error(vol->sb, "Failed to free hot clusters.");
 				NVolSetErrors(vol);
