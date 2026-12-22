@@ -50,6 +50,18 @@ void btrfs_inode_safe_disk_i_size_write(struct btrfs_inode *inode, u64 new_i_siz
 
 	spin_lock(&inode->lock);
 	i_size = new_i_size ?: i_size_read(&inode->vfs_inode);
+
+	/* Pairs with the barrier in btrfs_setsize(). */
+	smp_rmb();
+	/*
+	 * Only the truncate itself lowers it below the extents that it still has
+	 * to drop, not a write that completes meanwhile. A write that does not
+	 * finish the truncate first is below i_size, so i_size is not 0 then.
+	 */
+	if (!new_i_size && i_size > 0 && i_size < inode->disk_i_size &&
+	    test_bit(BTRFS_INODE_TRUNCATE_PENDING, &inode->runtime_flags))
+		goto out_unlock;
+
 	if (!inode->file_extent_tree) {
 		inode->disk_i_size = i_size;
 		goto out_unlock;
