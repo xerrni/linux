@@ -357,10 +357,16 @@ static int ntfs_read_iomap_begin_non_resident(struct inode *inode, loff_t offset
 	struct runlist_element *rl;
 	struct ntfs_volume *vol = ni->vol;
 	loff_t vcn_ofs;
-	loff_t rl_length;
+	loff_t rl_length, init_size;
+	unsigned long irqflags;
 
 	vcn = ntfs_bytes_to_cluster(vol, offset);
 	vcn_ofs = ntfs_bytes_to_cluster_off(vol, offset);
+
+	/* A write can raise it meanwhile, so use one value throughout. */
+	read_lock_irqsave(&ni->size_lock, irqflags);
+	init_size = ni->initialized_size;
+	read_unlock_irqrestore(&ni->size_lock, irqflags);
 
 	down_write(&ni->runlist.lock);
 	rl = ntfs_attr_vcn_to_rl(ni, vcn, &lcn);
@@ -396,7 +402,7 @@ static int ntfs_read_iomap_begin_non_resident(struct inode *inode, loff_t offset
 		}
 		iomap->addr = IOMAP_NULL_ADDR;
 	} else {
-		if (need_unwritten && offset >= ni->initialized_size)
+		if (need_unwritten && offset >= init_size)
 			iomap->type = IOMAP_UNWRITTEN;
 		else
 			iomap->type = IOMAP_MAPPED;
@@ -426,9 +432,9 @@ static int ntfs_read_iomap_begin_non_resident(struct inode *inode, loff_t offset
 
 	if (!(flags & IOMAP_ZERO) &&
 			iomap->type == IOMAP_MAPPED &&
-			iomap->offset < ni->initialized_size &&
-			iomap->offset + iomap->length > ni->initialized_size) {
-		iomap->length = round_up(ni->initialized_size, 1 << inode->i_blkbits) -
+			iomap->offset < init_size &&
+			iomap->offset + iomap->length > init_size) {
+		iomap->length = round_up(init_size, 1 << inode->i_blkbits) -
 			iomap->offset;
 	}
 	iomap->flags |= IOMAP_F_MERGED;

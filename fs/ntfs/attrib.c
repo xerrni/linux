@@ -2440,6 +2440,7 @@ int ntfs_attr_set_initialized_size(struct ntfs_inode *ni, loff_t new_size)
 {
 	struct ntfs_attr_search_ctx *ctx;
 	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
+	unsigned long flags;
 	int err = 0;
 
 	if (!NInoNonResident(ni))
@@ -2455,7 +2456,9 @@ int ntfs_attr_set_initialized_size(struct ntfs_inode *ni, loff_t new_size)
 		goto out_ctx;
 
 	ctx->attr->data.non_resident.initialized_size = cpu_to_le64(new_size);
+	write_lock_irqsave(&ni->size_lock, flags);
 	ni->initialized_size = new_size;
+	write_unlock_irqrestore(&ni->size_lock, flags);
 	mark_mft_record_dirty(ctx->ntfs_ino);
 out_ctx:
 	ntfs_attr_put_search_ctx(ctx);
