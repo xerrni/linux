@@ -193,7 +193,8 @@ static bool __ntfs_iomap_valid(struct inode *inode, const struct iomap *iomap,
 	start = iomap->offset;
 	/*
 	 * Writeback may allocate the clusters this write has copied into
-	 * already; only those from the one the copy is in on matter.
+	 * already; only those from the one the copy is in on matter.  While
+	 * the gap before the write is zeroed, the copy is not in this mapping.
 	 */
 	if (copy) {
 		read_lock_irqsave(&ni->size_lock, flags);
@@ -681,8 +682,13 @@ remap_rl:
 			iomap->length = rl_length - vcn_ofs;
 		else
 			iomap->length = length;
-		/* before writeback can see the new delalloc clusters */
-		ntfs_set_uncopied(ni, offset, offset + iomap->length);
+		/*
+		 * Before writeback can see the new delalloc clusters.  The range
+		 * can end after this mapping: a later part of the write can
+		 * have a delalloc cluster that is dirty only in part.
+		 */
+		ntfs_set_uncopied(ni, offset, max_t(loff_t, ni->uncopied_end,
+						    offset + iomap->length));
 		up_write(&ni->runlist.lock);
 		mutex_unlock(&mrec_ni->mrec_lock);
 
