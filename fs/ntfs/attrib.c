@@ -6218,8 +6218,8 @@ int ntfs_non_resident_attr_collapse_range(struct ntfs_inode *ni, s64 start_vcn, 
 	ntfs_release_delalloc_runs(ni, punch_rl, 0);
 	/* Those after the range move down, as low as its start. */
 	write_lock_irqsave(&ni->size_lock, flags);
-	ni->partial_start = min(ni->partial_start,
-				ntfs_cluster_to_bytes(vol, start_vcn));
+	ni->partial_start = min_t(loff_t, ni->partial_start,
+				  ntfs_cluster_to_bytes(vol, start_vcn));
 	write_unlock_irqrestore(&ni->size_lock, flags);
 
 	ni->allocated_size -= ntfs_cluster_to_bytes(vol, len);
