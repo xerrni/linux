@@ -4566,8 +4566,10 @@ void ntfs_attr_punch_delalloc(struct ntfs_inode *ni, s64 start_vcn, s64 len)
 	lockdep_assert_held_write(&ni->runlist.lock);
 
 	/* A part of the runlist that is not mapped has no delalloc runs. */
-	rl = ni->runlist.rl;
-	while (vcn < end_vcn && rl && rl->length) {
+	rl = __ntfs_attr_find_vcn_nolock(&ni->runlist, start_vcn);
+	if (IS_ERR(rl))
+		return;
+	while (vcn < end_vcn && rl->length) {
 		run_end = min(rl->vcn + rl->length, end_vcn);
 		if (run_end <= vcn || rl->lcn != LCN_DELALLOC) {
 			vcn = max(vcn, run_end);
