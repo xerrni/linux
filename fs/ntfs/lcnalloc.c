@@ -13,6 +13,7 @@
  * Copyright (c) 2008-2009 Jean-Pierre Andre
  */
 
+#include <linux/bitops.h>
 #include <linux/blkdev.h>
 
 #include "lcnalloc.h"
@@ -840,6 +841,78 @@ out_restore:
 	memalloc_nofs_restore(memalloc_flags);
 
 	return err < 0 ? ERR_PTR(err) : rl;
+}
+
+/*
+ * Return 0 if the clusters [@lcn, @lcn + @count) are free, or -EBUSY.  Part of
+ * $Bitmap that could not be read when the free clusters were counted has none
+ * in the count, so nothing can be allocated there: return -EIO.
+ */
+static int ntfs_clusters_check_free(struct ntfs_volume *vol, s64 lcn, s64 count)
+{
+	const unsigned int shift = PAGE_SHIFT + 3;	/* clusters per page */
+	s64 end = lcn + count;
+
+	lockdep_assert_held_write(&vol->lcnbmp_lock);
+	while (lcn < end) {
+		s64 page_lcn = round_down(lcn, 1LL << shift);
+		unsigned long last = min(end - page_lcn, 1LL << shift);
+		struct folio *folio;
+		unsigned long bit;
+		void *bmp;
+
+		folio = ntfs_read_metadata_folio(vol->lcnbmp_ino->i_mapping,
+						 lcn >> shift);
+		if (IS_ERR(folio))
+			return PTR_ERR(folio);
+		folio_lock(folio);
+		bmp = kmap_local_folio(folio, 0);
+		bit = find_next_bit_le(bmp, last, lcn - page_lcn);
+		kunmap_local(bmp);
+		folio_unlock(folio);
+		folio_put(folio);
+		if (bit < last)
+			return -EBUSY;
+		if (vol->lcn_empty_bits_per_page[lcn >> shift] <
+		    page_lcn + last - lcn)
+			return -EIO;
+		lcn = page_lcn + last;
+	}
+	return 0;
+}
+
+/*
+ * ntfs_cluster_alloc_at - allocate the given clusters on an ntfs volume
+ * @vol:	mounted ntfs volume on which to allocate the clusters
+ * @lcn:	first cluster to allocate
+ * @count:	number of clusters to allocate
+ *
+ * Unlike ntfs_cluster_alloc(), this does not look for other clusters when these
+ * are not free.  The caller checks that they are inside the volume.
+ *
+ * Return 0 on success, -EBUSY if some of the clusters are in use, -ENOSPC if
+ * delayed allocations need them, or another -errno on error.
+ */
+int ntfs_cluster_alloc_at(struct ntfs_volume *vol, s64 lcn, s64 count)
+{
+	unsigned int nofs_flags;
+	int err;
+
+	if (ntfs_reserve_clusters(vol, count, false) < 0)
+		return -ENOSPC;
+
+	nofs_flags = memalloc_nofs_save();
+	down_write(&vol->lcnbmp_lock);
+	err = ntfs_clusters_check_free(vol, lcn, count);
+	if (!err)
+		err = ntfs_bitmap_set_run(vol->lcnbmp_ino, lcn, count);
+	if (err)
+		ntfs_release_dirty_clusters(vol, count);
+	else
+		ntfs_take_reserved_clusters(vol, count);
+	up_write(&vol->lcnbmp_lock);
+	memalloc_nofs_restore(nofs_flags);
+	return err;
 }
 
 /*
