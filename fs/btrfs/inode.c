@@ -5410,6 +5410,10 @@ static int btrfs_setsize(struct inode *inode, struct iattr *attr)
 	}
 
 	if (newsize > oldsize) {
+		ret = btrfs_finish_truncate(BTRFS_I(inode));
+		if (ret)
+			return ret;
+
 		/*
 		 * Don't do an expanding truncate while snapshotting is ongoing.
 		 * This is to ensure the snapshot captures a fully consistent
@@ -5456,25 +5460,22 @@ static int btrfs_setsize(struct inode *inode, struct iattr *attr)
 			set_bit(BTRFS_INODE_FLUSH_ON_CLOSE,
 				&BTRFS_I(inode)->runtime_flags);
 
+		if (newsize < oldsize)
+			set_bit(BTRFS_INODE_TRUNCATE_PENDING,
+				&BTRFS_I(inode)->runtime_flags);
+
 		truncate_setsize(inode, newsize);
 
 		inode_dio_wait(inode);
 
-		ret = btrfs_truncate(BTRFS_I(inode), newsize == oldsize);
-		if (ret && inode->i_nlink) {
-			int ret2;
-
-			/*
-			 * Truncate failed, so fix up the in-memory size. We
-			 * adjusted disk_i_size down as we removed extents, so
-			 * wait for disk_i_size to be stable and then update the
-			 * in-memory size to match.
-			 */
-			ret2 = btrfs_wait_ordered_range(BTRFS_I(inode), 0, (u64)-1);
-			if (ret2)
-				return ret2;
-			i_size_write(inode, BTRFS_I(inode)->disk_i_size);
-		}
+		/*
+		 * If this fails, i_size stays at the new size. The page cache
+		 * past it is gone, and it can have been newer than the extents,
+		 * so the old size can't be restored.
+		 */
+		ret = btrfs_truncate(BTRFS_I(inode), newsize == oldsize &&
+				     !test_bit(BTRFS_INODE_TRUNCATE_PENDING,
+					       &BTRFS_I(inode)->runtime_flags));
 	}
 
 	return ret;
@@ -5663,6 +5664,7 @@ void btrfs_evict_inode(struct inode *inode)
 	struct btrfs_trans_handle *trans;
 	struct btrfs_root *root = BTRFS_I(inode)->root;
 	struct btrfs_block_rsv rsv;
+	bool finish_truncate;
 	int ret;
 
 	trace_btrfs_inode_evict(inode);
@@ -5673,7 +5675,13 @@ void btrfs_evict_inode(struct inode *inode)
 	fs_info = inode_to_fs_info(inode);
 	evict_inode_truncate_pages(inode);
 
-	if (inode->i_nlink &&
+	/* Keep the inode, but drop the extents a failed truncate left past EOF. */
+	finish_truncate = inode->i_nlink &&
+		test_bit(BTRFS_INODE_TRUNCATE_PENDING, &BTRFS_I(inode)->runtime_flags) &&
+		btrfs_root_refs(&root->root_item) != 0 &&
+		!btrfs_root_readonly(root) && !sb_rdonly(inode->i_sb);
+
+	if (inode->i_nlink && !finish_truncate &&
 	    ((btrfs_root_refs(&root->root_item) != 0 &&
 	      btrfs_root_id(root) != BTRFS_ROOT_TREE_OBJECTID) ||
 	     btrfs_is_free_space_inode(BTRFS_I(inode))))
@@ -5693,7 +5701,7 @@ void btrfs_evict_inode(struct inode *inode)
 	if (test_bit(BTRFS_FS_LOG_RECOVERING, &fs_info->flags))
 		goto out;
 
-	if (inode->i_nlink > 0) {
+	if (inode->i_nlink > 0 && !finish_truncate) {
 		BUG_ON(btrfs_root_refs(&root->root_item) != 0 &&
 		       btrfs_root_id(root) != BTRFS_ROOT_TREE_OBJECTID);
 		goto out;
@@ -5713,20 +5721,23 @@ void btrfs_evict_inode(struct inode *inode)
 	 * we're removing the inode completely so that'll be taken care of in
 	 * the truncate.
 	 */
-	btrfs_kill_delayed_inode_items(BTRFS_I(inode));
+	if (!finish_truncate)
+		btrfs_kill_delayed_inode_items(BTRFS_I(inode));
 
 	btrfs_init_metadata_block_rsv(fs_info, &rsv, BTRFS_BLOCK_RSV_TEMP);
 	rsv.size = btrfs_calc_metadata_size(fs_info, 1);
 	rsv.failfast = true;
 
-	btrfs_i_size_write(BTRFS_I(inode), 0);
+	if (!finish_truncate)
+		btrfs_i_size_write(BTRFS_I(inode), 0);
 
 	while (1) {
 		struct btrfs_truncate_control control = {
 			.inode = BTRFS_I(inode),
 			.ino = btrfs_ino(BTRFS_I(inode)),
-			.new_size = 0,
-			.min_type = 0,
+			.new_size = inode->i_size,
+			.min_type = finish_truncate ? BTRFS_EXTENT_DATA_KEY : 0,
+			.clear_extent_range = finish_truncate,
 		};
 
 		trans = evict_refill_and_join(root, &rsv);
@@ -5737,6 +5748,21 @@ void btrfs_evict_inode(struct inode *inode)
 
 		ret = btrfs_truncate_inode_items(trans, root, &control);
 		trans->block_rsv = &fs_info->trans_block_rsv;
+		if (finish_truncate && (ret >= 0 || control.sub_bytes)) {
+			int ret2;
+
+			inode_sub_bytes(inode, control.sub_bytes);
+			btrfs_inode_safe_disk_i_size_write(BTRFS_I(inode),
+							   ret < 0 ? control.last_size : 0);
+			ret2 = btrfs_update_inode_item(trans, BTRFS_I(inode));
+			if (unlikely(ret2)) {
+				btrfs_abort_transaction(trans, ret2);
+				ret = ret2;
+			}
+			/* A compressed inline extent can stay longer than the file. */
+			if (ret == BTRFS_NEED_TRUNCATE_BLOCK)
+				ret = 0;
+		}
 		btrfs_end_transaction(trans);
 		/*
 		 * We have not added new delayed items for our inode after we
@@ -5749,6 +5775,9 @@ void btrfs_evict_inode(struct inode *inode)
 		else if (!ret)
 			break;
 	}
+
+	if (finish_truncate)
+		goto out_release;
 
 	/*
 	 * Errors here aren't a big deal, it just means we leave orphan items in
@@ -7961,10 +7990,7 @@ static int btrfs_truncate(struct btrfs_inode *inode, bool skip_writeback)
 	 * 1 for updating the inode.
 	 *
 	 * Like unlink, a truncate frees space, so do not enforce qgroup limits
-	 * and use the global reserve if needed. Failing here would leave the
-	 * file extent items past the new size in place, while btrfs_setsize()
-	 * resets i_size to a disk_i_size that the ordered extents we waited
-	 * for may have lowered to the new size.
+	 * and use the global reserve if needed.
 	 */
 	trans = btrfs_start_transaction_fallback_global_rsv(root, 2);
 	if (IS_ERR(trans)) {
@@ -8089,7 +8115,23 @@ out:
 	if (control.extents_found > 0)
 		btrfs_set_inode_full_sync(inode);
 
+	if (!ret)
+		clear_bit(BTRFS_INODE_TRUNCATE_PENDING, &inode->runtime_flags);
+
 	return ret;
+}
+
+/*
+ * Drop the extents that a failed truncate left past i_size, if there are any.
+ * Call this with the inode locked before the file grows, or their data shows up
+ * again, and before the inode is logged.
+ */
+int btrfs_finish_truncate(struct btrfs_inode *inode)
+{
+	if (!test_bit(BTRFS_INODE_TRUNCATE_PENDING, &inode->runtime_flags))
+		return 0;
+
+	return btrfs_truncate(inode, false);
 }
 
 struct inode *btrfs_new_subvol_inode(const struct mnt_idmap *idmap,
