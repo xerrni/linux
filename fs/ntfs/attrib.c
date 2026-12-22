@@ -17,6 +17,7 @@
  */
 
 #include <linux/bio.h>
+#include <linux/blkdev.h>
 #include <linux/string_choices.h>
 #include <linux/writeback.h>
 #include <linux/iomap.h>
@@ -6394,6 +6395,210 @@ unlock:
 	if (err == -EINVAL || err == -ENOENT || err == -ERANGE)
 		err = -EIO;
 	return err;
+}
+
+/*
+ * ntfs_attr_extent_end - get the first vcn after an extent of an attribute
+ * @ni:		ntfs inode of the attribute
+ * @a:		the extent, which ntfs_attr_lookup() found for @vcn
+ * @vcn:	a cluster of it
+ *
+ * The driver reads an attribute that is all in one extent also if highest_vcn
+ * is 0.  That looks like the first of several extents with one cluster in it,
+ * so do not guess.
+ *
+ * Return the vcn, -EOPNOTSUPP if highest_vcn does not tell, or -EIO if the
+ * extent is corrupt.
+ */
+s64 ntfs_attr_extent_end(struct ntfs_inode *ni, const struct attr_record *a,
+			 s64 vcn)
+{
+	s64 first, last;
+
+	if (!a->non_resident)
+		return -EIO;
+	first = le64_to_cpu(a->data.non_resident.lowest_vcn);
+	last = le64_to_cpu(a->data.non_resident.highest_vcn);
+	if (!first && !last &&
+	    ntfs_bytes_to_cluster(ni->vol, ni->allocated_size) > 1)
+		return -EOPNOTSUPP;
+	if (vcn < first || vcn > last || last == S64_MAX)
+		return -EIO;
+	return last + 1;
+}
+
+/*
+ * Rewrite the mapping pairs of the attribute extent in @ctx from the runlist.
+ * Its VCN range stays the same, so no other mft record changes.  If the new
+ * mapping pairs do not fit in the record, return -ENOSPC and change nothing.
+ */
+static int ntfs_attr_rewrite_extent(struct ntfs_inode *ni,
+				    struct ntfs_attr_search_ctx *ctx)
+{
+	struct attr_record *a = ctx->attr;
+	s64 first = le64_to_cpu(a->data.non_resident.lowest_vcn);
+	s64 last = le64_to_cpu(a->data.non_resident.highest_vcn);
+	u16 mp_ofs = le16_to_cpu(a->data.non_resident.mapping_pairs_offset);
+	int mp_size, err;
+	s8 *mp;
+
+	mp_size = ntfs_get_size_for_mapping_pairs(ni->vol, ni->runlist.rl,
+						  first, last, 0);
+	if (mp_size < 0)
+		return mp_size;
+	mp = kmalloc(mp_size, GFP_NOFS);
+	if (!mp)
+		return -ENOMEM;
+	err = ntfs_mapping_pairs_build(ni->vol, mp, mp_size, ni->runlist.rl,
+				       first, last, NULL, NULL, NULL);
+	if (!err)
+		err = ntfs_attr_record_resize(ctx->mrec, a, mp_ofs + mp_size);
+	if (!err) {
+		memcpy((u8 *)a + mp_ofs, mp, mp_size);
+		memset((u8 *)a + mp_ofs + mp_size, 0,
+		       le32_to_cpu(a->length) - mp_ofs - mp_size);
+	}
+	kfree(mp);
+	return err;
+}
+
+/* Write the mft record of @ctx, which has just changed, to the disk. */
+static int ntfs_attr_flush_extent(struct ntfs_attr_search_ctx *ctx)
+{
+	struct ntfs_inode *rec_ni = ctx->ntfs_ino;
+	struct ntfs_volume *vol = rec_ni->vol;
+	struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+	int err;
+
+	mark_mft_record_dirty(rec_ni);
+	down_read(&mft_ni->runlist.lock);
+	err = ntfs_get_block_mft_record(mft_ni, rec_ni);
+	up_read(&mft_ni->runlist.lock);
+	if (!err)
+		err = write_mft_record(rec_ni, ctx->mrec, 1);
+	if (!err)
+		err = blkdev_issue_flush(vol->sb->s_bdev);
+	/* Writeback has to try again, as the mapping in memory is newer. */
+	if (err)
+		mark_mft_record_dirty(rec_ni);
+	return err;
+}
+
+/*
+ * ntfs_attr_move_clusters - map a range of an attribute to other clusters
+ * @ni:		ntfs inode of the non-resident attribute
+ * @vcn:	first vcn of the range, which has no hole and no delalloc run
+ * @lcn:	first of the new clusters, allocated and holding the data
+ * @len:	number of clusters of the range, all mapped by one mft record
+ *
+ * This changes a single mft record, and the old clusters are freed only when
+ * that is on the disk, so a crash is no worse than at any other write of an mft
+ * record.  The caller has made sure that the new clusters are allocated and
+ * filled on the disk, and that the mft records of the inode there hold its
+ * current mapping.
+ *
+ * On error the range keeps its clusters and the new ones are freed.  If the mft
+ * record could not be written, the range has the new clusters, but the old ones
+ * are not freed, because the record on the disk may still point to them.  If
+ * the old ones could not be freed, the range has the new clusters as well.
+ *
+ * The caller holds the mrec_lock of the base inode.
+ *
+ * Return 0 on success and -errno on error, -ENOSPC if the new mapping pairs do
+ * not fit in the mft record, -EBUSY if the record does not map all of the range.
+ */
+int ntfs_attr_move_clusters(struct ntfs_inode *ni, s64 vcn, s64 lcn, s64 len)
+{
+	struct ntfs_volume *vol = ni->vol;
+	struct runlist_element new_rl[] = {
+		{ .vcn = vcn, .lcn = lcn, .length = len },
+		{ .vcn = vcn + len, .lcn = LCN_RL_NOT_MAPPED },
+	};
+	struct runlist_element *old_rl, *freed_rl = NULL, *rl;
+	struct ntfs_attr_search_ctx *ctx;
+	size_t old_count, new_count;
+	s64 end;
+	int err;
+
+	lockdep_assert_held(&ntfs_base_inode(ni)->mrec_lock);
+
+	ctx = ntfs_attr_get_search_ctx(ntfs_base_inode(ni), NULL);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		goto free_new;
+	}
+	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len, CASE_SENSITIVE,
+			       vcn, NULL, 0, ctx);
+	if (err)
+		goto put_ctx;
+	end = ntfs_attr_extent_end(ni, ctx->attr, vcn);
+	if (end < vcn + len) {
+		err = end < 0 ? end : -EBUSY;
+		goto put_ctx;
+	}
+
+	down_write(&ni->runlist.lock);
+	err = ntfs_attr_map_whole_runlist(ni);
+	if (err)
+		goto unlock;
+	old_rl = ni->runlist.rl;
+	old_count = ni->runlist.count;
+	rl = ntfs_rl_punch_hole_keep_dst(old_rl, old_count, vcn, len, &freed_rl,
+					 &new_count);
+	if (IS_ERR(rl)) {
+		err = PTR_ERR(rl);
+		goto unlock;
+	}
+	ntfs_bump_alloc_seq(ni);
+	ni->runlist.rl = rl;
+	ni->runlist.count = new_count;
+	rl = ntfs_runlists_merge_keep_src(&ni->runlist, new_rl,
+					  ARRAY_SIZE(new_rl), &new_count);
+	if (IS_ERR(rl)) {
+		err = PTR_ERR(rl);
+	} else {
+		ni->runlist.rl = rl;
+		ni->runlist.count = new_count;
+		err = ntfs_attr_rewrite_extent(ni, ctx);
+	}
+	if (err) {
+		kvfree(ni->runlist.rl);
+		ni->runlist.rl = old_rl;
+		ni->runlist.count = old_count;
+		goto unlock;
+	}
+	up_write(&ni->runlist.lock);
+	kvfree(old_rl);
+
+	err = ntfs_attr_flush_extent(ctx);
+	ntfs_attr_put_search_ctx(ctx);
+	if (err) {
+		ntfs_error(vol->sb,
+			   "Failed to write the new mapping of inode 0x%llx (error %d).  Run chkdsk.",
+			   ni->mft_no, err);
+		NVolSetErrors(vol);
+	} else {
+		err = ntfs_cluster_free_from_rl(vol, freed_rl);
+		if (err) {
+			ntfs_error(vol->sb,
+				   "Failed to free the old clusters of a moved range");
+			NVolSetErrors(vol);
+		}
+	}
+	kvfree(freed_rl);
+	return err;
+
+unlock:
+	up_write(&ni->runlist.lock);
+	kvfree(freed_rl);
+put_ctx:
+	ntfs_attr_put_search_ctx(ctx);
+free_new:
+	if (ntfs_cluster_free_from_rl(vol, new_rl)) {
+		ntfs_error(vol->sb, "Failed to free the new clusters of a range");
+		NVolSetErrors(vol);
+	}
+	return err == -ENOENT ? -EIO : err;
 }
 
 int ntfs_non_resident_attr_punch_hole(struct ntfs_inode *ni, s64 start_vcn, s64 len)

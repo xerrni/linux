@@ -112,6 +112,9 @@ int ntfs_non_resident_attr_insert_range(struct ntfs_inode *ni, s64 start_vcn, s6
 int ntfs_non_resident_attr_collapse_range(struct ntfs_inode *ni, s64 start_vcn, s64 len);
 int ntfs_attr_replace_clusters(struct ntfs_inode *ni, s64 vcn, s64 len,
 			       struct runlist_element *new_rl);
+s64 ntfs_attr_extent_end(struct ntfs_inode *ni, const struct attr_record *a,
+			 s64 vcn);
+int ntfs_attr_move_clusters(struct ntfs_inode *ni, s64 vcn, s64 lcn, s64 len);
 int ntfs_non_resident_attr_punch_hole(struct ntfs_inode *ni, s64 start_vcn, s64 len);
 void ntfs_release_delalloc_evicted(struct ntfs_inode *ni);
 void ntfs_attr_punch_delalloc(struct ntfs_inode *ni, s64 start_vcn, s64 len);
