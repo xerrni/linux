@@ -5669,9 +5669,13 @@ static void ntfs_map_cluster_rehold(struct ntfs_volume *vol, bool was_delalloc,
 		ntfs_hold_dirty_clusters(vol, clu_count);
 }
 
+/*
+ * Map @vcn_start, allocate its clusters if it is a hole or a delalloc run.  Zero
+ * the new clusters on disk from file offset @zero_from on, unless it is -1.
+ */
 int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 		s64 *lcn_count, s64 max_clu_count, bool *balloc, bool update_mp,
-		bool skip_holes, bool zero_new)
+		bool skip_holes, loff_t zero_from)
 {
 	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
 	struct ntfs_volume *vol = ni->vol;
@@ -5729,6 +5733,11 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 		goto out;
 	}
 
+	/* The zeroing holds the locks, so do not zero too much. */
+	if (zero_from >= 0)
+		clu_count = min_t(s64, clu_count,
+				  max(SZ_16M >> vol->cluster_size_bits, 1));
+
 	/* Search backwards to find the best lcn to start seek from. */
 	rlc = rl;
 	while (rlc->vcn) {
@@ -5784,10 +5793,12 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 	 * readers map them, and they must not see what the clusters held
 	 * before.
 	 */
-	if (zero_new) {
+	if (zero_from >= 0) {
+		loff_t skip = max(zero_from - ntfs_cluster_to_bytes(vol, vcn), 0);
+
 		err = ntfs_dio_zero_range(VFS_I(ni),
-					  ntfs_cluster_to_bytes(vol, lcn),
-					  ntfs_cluster_to_bytes(vol, clu_count));
+					  ntfs_cluster_to_bytes(vol, lcn) + skip,
+					  ntfs_cluster_to_bytes(vol, clu_count) - skip);
 		if (err) {
 			ntfs_map_cluster_rehold(vol, was_delalloc, clu_count);
 			if (ntfs_cluster_free_from_rl(vol, rlc)) {
@@ -6334,7 +6345,6 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 	s64 vcn_start, vcn_end, vcn_uninit, vcn, try_alloc_cnt;
 	s64 lcn, alloc_cnt;
 	s64 rl_lcn, rl_length, rl_vcn;
-	s64 zero_max = max_t(s64, 1, ntfs_bytes_to_cluster(vol, SZ_16M));
 	int err = 0;
 	struct runlist_element *rl;
 	bool balloc;
@@ -6448,9 +6458,9 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 						NTFS_INODE_MUTEX_NORMAL);
 				down_write(&ni->runlist.lock);
 				err = ntfs_attr_map_cluster(ni, vcn, &lcn, &alloc_cnt,
-							    min(try_alloc_cnt, zero_max),
+							    try_alloc_cnt,
 							    &balloc, NInoAttr(ni),
-							    false, true);
+							    false, 0);
 				up_write(&ni->runlist.lock);
 				mutex_unlock(&base_ni->mrec_lock);
 				if (err)
@@ -6475,7 +6485,7 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 		down_write(&ni->runlist.lock);
 		err = ntfs_attr_map_cluster(ni, vcn, &lcn, &alloc_cnt,
 					    try_alloc_cnt, &balloc, NInoAttr(ni),
-					    false, false);
+					    false, -1);
 		up_write(&ni->runlist.lock);
 		mutex_unlock(&base_ni->mrec_lock);
 		if (err || fatal_signal_pending(current))

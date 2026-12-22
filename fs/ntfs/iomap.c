@@ -50,17 +50,18 @@ void ntfs_set_partial(struct ntfs_inode *ni, loff_t end)
  * A delalloc cluster is dirty as a whole up to initialized_size, so writeback
  * can allocate a run of them at once and write what is dirty.  There are two
  * exceptions, where readers that do not take the inode lock (page faults,
- * splice()) would find the old contents of the new clusters.  Set @zero for
+ * splice()) would find the old contents of the new clusters.  Set @zero_from for
  * them, to zero the clusters on disk before the runlist shows them:
  *  - The write in progress has not copied into its clusters yet.  Stop before
  *    them.  iomap dirties a folio before ->put_folio() moves uncopied_start, so
- *    writeback can also start in one of them: map that one alone.
+ *    writeback can also start in one of them: map that one alone.  What was
+ *    copied is dirty, so zero only the rest.
  *  - The cluster may be dirty only in part, see ntfs_set_partial().
  *
  * The caller holds the runlist lock for writing.
  */
 static loff_t ntfs_writeback_limit(struct ntfs_inode *ni, loff_t offset,
-				   loff_t end, bool *zero)
+				   loff_t end, loff_t *zero_from)
 {
 	u32 cs = ni->vol->cluster_size;
 	unsigned long flags;
@@ -74,12 +75,14 @@ static loff_t ntfs_writeback_limit(struct ntfs_inode *ni, loff_t offset,
 			end = min(end, start);
 		} else {
 			end = min(end, round_down(offset, cs) + cs);
-			*zero = true;
+			*zero_from = max(round_down(offset, cs),
+					 round_down(ni->uncopied_start,
+						    i_blocksize(VFS_I(ni))));
 		}
 	}
 	if (offset < ni->partial_end) {
 		end = min(end, ni->partial_end);
-		*zero = true;
+		*zero_from = 0;
 	}
 	read_unlock_irqrestore(&ni->size_lock, flags);
 	return end;
@@ -774,7 +777,8 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 	struct ntfs_volume *vol = ni->vol;
 	loff_t vcn_ofs, rl_length;
 	s64 vcn, start_lcn, lcn_count;
-	bool balloc = false, update_mp, zero_new, dio_append = false;
+	bool balloc = false, update_mp, dio_append = false;
+	loff_t zero_from = -1;
 	int err;
 	s64 max_clu_count =
 		ntfs_bytes_to_cluster(vol, round_up(length, vol->cluster_size));
@@ -790,10 +794,11 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 	 * before other readers can map the cluster.  Not so if only the end of
 	 * the file cuts @length and the folio has the whole cluster.
 	 */
-	zero_new = ntfs_iomap_flags & NTFS_IOMAP_FLAGS_MKWRITE &&
-		   (offset | length) & vol->cluster_size_mask &&
-		   (vol->cluster_size > PAGE_SIZE ||
-		    offset + length < i_size_read(inode));
+	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_MKWRITE &&
+	    (offset | length) & vol->cluster_size_mask &&
+	    (vol->cluster_size > PAGE_SIZE ||
+	     offset + length < i_size_read(inode)))
+		zero_from = 0;
 	/*
 	 * Direct I/O does not fill holes: the new clusters would be in the
 	 * runlist, readable by buffered reads, page faults and splice(),
@@ -807,24 +812,21 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_DIO) {
 		dio_append = round_down(offset, vol->cluster_size) >=
 			     i_size_read(inode);
-		zero_new = !dio_append;
+		if (!dio_append)
+			zero_from = 0;
 	}
 	down_write(&ni->runlist.lock);
 	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_WRITEBACK) {
 		length = ntfs_writeback_limit(ni, offset, offset + length,
-					      &zero_new) - offset;
+					      &zero_from) - offset;
 		max_clu_count = ntfs_bytes_to_cluster(vol, length +
 						      vol->cluster_size - 1);
 	}
-	/* The zeroing holds the locks, so do not zero too much. */
-	if (zero_new)
-		max_clu_count = min_t(s64, max_clu_count,
-				      max(SZ_16M >> vol->cluster_size_bits, 1));
 	err = ntfs_attr_map_cluster(ni, vcn, &start_lcn, &lcn_count,
 			max_clu_count, &balloc, update_mp,
 			ntfs_iomap_flags & (NTFS_IOMAP_FLAGS_WRITEBACK |
 					    NTFS_IOMAP_FLAGS_DIO) && !dio_append,
-			zero_new);
+			zero_from);
 	/*
 	 * iomap leaves the folio clean, while the cluster stays delalloc: a
 	 * later write to one block of it does not bring the others back.
