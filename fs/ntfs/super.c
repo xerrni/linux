@@ -491,6 +491,8 @@ static int ntfs_write_volume_flags(struct ntfs_volume *vol,
 	flags &= ~(le16_to_cpu(clear_bits) & le16_to_cpu(VOLUME_FLAGS_MASK));
 	if (dirty_if_errors && NVolErrors(vol))
 		flags |= le16_to_cpu(VOLUME_IS_DIRTY);
+	if (!(flags & le16_to_cpu(VOLUME_IS_DIRTY)))
+		NVolClearDirtyOnDisk(vol);
 	ntfs_debug("Entering, old flags = 0x%x, new flags = 0x%x.",
 			le16_to_cpu(vol->vol_flags), flags);
 
@@ -540,6 +542,46 @@ put_unm_err_out:
 int ntfs_set_volume_flags(struct ntfs_volume *vol, __le16 flags)
 {
 	return ntfs_write_volume_flags(vol, flags, 0, false);
+}
+
+/*
+ * ntfs_flush_volume_dirty - make sure VOLUME_IS_DIRTY is on the disk
+ * @vol:	ntfs volume, mounted read-write
+ *
+ * ntfs_set_volume_flags() leaves writing the flag to writeback.  This is for
+ * changes that a check of the volume has to undo when they are interrupted.
+ *
+ * Return 0 on success and -errno on error.
+ */
+int ntfs_flush_volume_dirty(struct ntfs_volume *vol)
+{
+	struct ntfs_inode *vol_ni = NTFS_I(vol->vol_ino);
+	loff_t pos = (loff_t)vol_ni->mft_no << vol->mft_record_size_bits;
+	struct address_space *mapping = vol->mft_ino->i_mapping;
+	errseq_t since;
+	int err;
+
+	if (NVolDirtyOnDisk(vol))
+		return 0;
+	since = filemap_sample_wb_err(mapping);
+	err = ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
+	if (err)
+		return err;
+	/* The flag may have been set before and still not be written. */
+	mark_mft_record_dirty(vol_ni);
+	err = __ntfs_write_inode(vol->vol_ino, 1);
+	/* Writeback may have cleaned the record first and be writing it. */
+	if (!err)
+		err = filemap_fdatawait_range_keep_errors(mapping, pos,
+				pos + vol->mft_record_size - 1);
+	/* Another waiter may have been told of an error and cleared it. */
+	if (!err)
+		err = filemap_check_wb_err(mapping, since);
+	if (!err)
+		err = blkdev_issue_flush(vol->sb->s_bdev);
+	if (!err)
+		NVolSetDirtyOnDisk(vol);
+	return err;
 }
 
 /*
