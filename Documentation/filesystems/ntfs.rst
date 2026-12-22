@@ -258,3 +258,57 @@ FS_IOC_GETFSMAP reports the free and used space of the volume from $Bitmap
 (see include/uapi/linux/fsmap.h). NTFS keeps no reverse mapping, so used
 space has the owner FMR_OWN_UNKNOWN and free space FMR_OWN_FREE. No
 privileges are needed.
+
+Online defragmentation
+======================
+
+NTFS_IOC_MOVE_RANGE moves the data of a regular file to another place on the
+volume. A defragmenter picks the place from the free space map above and finds
+the extents of the file with FS_IOC_FIEMAP. ``struct ntfs_move_range`` in
+include/uapi/linux/ntfs.h names a range of the file and the offset on the volume
+to move it to, in bytes, as multiples of the cluster size. Contents, sizes and
+timestamps of the file stay the same.
+
+The whole range must have clusters: a hole in it is an error. Delayed
+allocations are written first. The destination must be free, except for what is
+already at its place. It may be in the MFT zone, which the driver itself uses for
+data when other space runs out. Space that a file has just freed can still belong
+to it on the disk, as for any write to it. To avoid most of that, call syncfs()
+after reading the free space map and before moving anything there.
+
+The range is moved in chunks of up to 16 MiB. While a chunk is moved, the file
+cannot be written or truncated, and read() waits unless the data is in the page
+cache. Before that, all the dirty data and metadata of the file are written,
+which is not limited by the size of a chunk. After a crash, a file has all of the old or all of the new clusters of a
+chunk, and both hold its data. This relies on the MFT record reaching the disk
+in one piece, like every change of one. Clusters that no file uses can be left
+marked in use. The volume is then marked dirty, so that ntfsck or chkdsk frees
+them.
+
+The ioctl returns 0 when the whole range is at the destination. On an error,
+``moved`` tells how much was moved from the start of the range. If writing the
+MFT record failed, the chunk behind that may have moved too. Moving the same
+range to the same place again goes on from there. Between two chunks others can
+change the file, so FS_IOC_FIEMAP tells what it is like now. The file may be
+open for reading only, as programs that run cannot be opened for writing. The
+errors are:
+
+=========== ====================================================================
+EPERM       The caller lacks CAP_SYS_ADMIN, or the file is a system file,
+            immutable or append-only.
+EINVAL      The arguments are not valid, the range goes past the allocated size,
+            or it has a hole.
+EOPNOTSUPP  The data is resident, compressed or encrypted, or its MFT record
+            does not tell how many clusters it maps.
+EIO         Reading or writing failed, or the driver has found errors on the
+            volume since it was mounted. Check the volume.
+ETXTBSY     The file is an active swap file.
+EBUSY       Part of the destination is in use, or the mapping of the file kept
+            changing.
+ENOSPC      Delayed allocations need the free clusters, or the MFT record that
+            maps the range has no room for the new mapping. That happens when a
+            move splits a run of a very fragmented file. Moving more runs to one
+            place at once makes the mapping smaller instead.
+EROFS       The volume is mounted read-only.
+EINTR       The process was killed.
+=========== ====================================================================
