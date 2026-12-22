@@ -2656,11 +2656,8 @@ int __ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 		 * size before it has written them.  Writeback zeroes those that
 		 * it allocates from now on, see ntfs_writeback_limit().  When
 		 * the cluster of the old size is allocated already, zero the
-		 * rest of it here, up to the end of the write.
-		 *
-		 * A write within the block of the old size leaves nothing to
-		 * zero.  For direct I/O, the zeroes would be written right
-		 * before the data.
+		 * rest of it here, up to the end of the write.  For direct I/O,
+		 * the zeroes would be written right before the data.
 		 */
 		if (offset < new_size)
 			ntfs_set_uncopied(ni, max(offset, old_init_size),
@@ -2668,7 +2665,6 @@ int __ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 		zero_end = min(new_size, round_up(old_init_size,
 						  ni->vol->cluster_size));
 		if (zero_end <= max(offset, old_init_size) || direct ||
-		    new_size <= round_up(old_init_size, i_blocksize(vi)) ||
 		    !ntfs_offset_is_allocated(ni, old_init_size))
 			zero_end = offset;
 		if (old_init_size < zero_end) {
