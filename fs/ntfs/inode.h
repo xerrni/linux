@@ -96,6 +96,12 @@ enum ntfs_inode_mutex_lock_class {
  * @i_dealloc_clusters: delayed allocated clusters.
  * @alloc_seq: bumped under the runlist lock whenever clusters are allocated
  *   for a hole or delalloc run; a buffered write's ->iomap_valid() uses it.
+ * @uncopied_start: start of the range that the buffered or direct write in
+ *   progress has not written yet, see ntfs_writeback_limit().  Guarded by
+ *   @size_lock.
+ * @uncopied_end: end of that range; none when not above @uncopied_start.
+ * @copy_cookie: state of @alloc_seq when the copy of a buffered write last
+ *   found the rest of its mapping good, or 0.  Guarded by the inode lock.
  * @target: symlink buffer.
  * @linuxflags: Linux-specific file attributes loaded from the $LINUXFLAGS EA.
  */
@@ -147,6 +153,9 @@ struct ntfs_inode {
 	} ext;
 	unsigned int i_dealloc_clusters;
 	unsigned int alloc_seq;
+	loff_t uncopied_start;
+	loff_t uncopied_end;
+	u64 copy_cookie;
 	__le32 reparse_tag;
 	__le32 reparse_flags;
 	char *target;
