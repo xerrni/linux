@@ -100,8 +100,9 @@ enum ntfs_inode_mutex_lock_class {
  *   progress has not written yet, see ntfs_writeback_limit().  Guarded by
  *   @size_lock.
  * @uncopied_end: end of that range; none when not above @uncopied_start.
- * @partial_end: a delalloc cluster below this offset may be dirty in part, see
- *   ntfs_set_partial().  Guarded by @size_lock.
+ * @partial_start: a delalloc cluster from this offset on may be dirty in part,
+ *   see ntfs_set_partial().  Guarded by @size_lock.
+ * @partial_end: end of that range, or 0 if there is none.
  * @target: symlink buffer.
  * @linuxflags: Linux-specific file attributes loaded from the $LINUXFLAGS EA.
  */
@@ -155,6 +156,7 @@ struct ntfs_inode {
 	unsigned int alloc_seq;
 	loff_t uncopied_start;
 	loff_t uncopied_end;
+	loff_t partial_start;
 	loff_t partial_end;
 	__le32 reparse_tag;
 	__le32 reparse_flags;

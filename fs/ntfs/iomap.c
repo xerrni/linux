@@ -31,15 +31,18 @@ void ntfs_set_uncopied(struct ntfs_inode *ni, loff_t start, loff_t end)
 }
 
 /*
- * A delalloc cluster up to the one before @end may be dirty only in part, after
+ * A delalloc cluster of [@start, @end) may be dirty only in part, after
  * a failure or a store through a mapping past initialized_size.
  */
-void ntfs_set_partial(struct ntfs_inode *ni, loff_t end)
+void ntfs_set_partial(struct ntfs_inode *ni, loff_t start, loff_t end)
 {
 	unsigned long flags;
 
+	start = round_down(start, ni->vol->cluster_size);
 	end = min_t(u64, round_up((u64)end, ni->vol->cluster_size), LLONG_MAX);
 	write_lock_irqsave(&ni->size_lock, flags);
+	ni->partial_start = ni->partial_end ? min(ni->partial_start, start) :
+					      start;
 	ni->partial_end = max(ni->partial_end, end);
 	write_unlock_irqrestore(&ni->size_lock, flags);
 }
@@ -78,8 +81,12 @@ static loff_t ntfs_writeback_limit(struct ntfs_inode *ni, loff_t offset,
 		}
 	}
 	if (offset < ni->partial_end) {
-		end = min(end, ni->partial_end);
-		*zero = true;
+		if (offset < ni->partial_start) {
+			end = min(end, ni->partial_start);
+		} else {
+			end = min(end, ni->partial_end);
+			*zero = true;
+		}
 	}
 	read_unlock_irqrestore(&ni->size_lock, flags);
 	return end;
@@ -743,7 +750,7 @@ remap_rl:
 			if (err) {
 				/* It is zeroed folio by folio. */
 				if (vol->cluster_size > PAGE_SIZE)
-					ntfs_set_partial(ni, offset +
+					ntfs_set_partial(ni, offset, offset +
 							 iomap->length);
 				/* Nothing will be copied. */
 				__ntfs_write_delalloc_release(inode, offset,
@@ -841,7 +848,7 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 	 * later write to one block of it does not bring the others back.
 	 */
 	if (err && ntfs_iomap_flags & NTFS_IOMAP_FLAGS_WRITEBACK)
-		ntfs_set_partial(ni, round_up(offset + 1,
+		ntfs_set_partial(ni, offset, round_up(offset + 1,
 				mapping_max_folio_size(inode->i_mapping)));
 	/*
 	 * This raises initialized_size below.  The cluster of the old size may be
@@ -852,7 +859,7 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 
 		if (init_size & vol->cluster_size_mask &&
 		    offset + length > init_size)
-			ntfs_set_partial(ni, init_size);
+			ntfs_set_partial(ni, init_size, init_size);
 	}
 	up_write(&ni->runlist.lock);
 	mutex_unlock(&mrec_ni->mrec_lock);
@@ -1204,7 +1211,7 @@ static void ntfs_write_delalloc_release(struct inode *inode, loff_t pos,
 				   "Failed to zero [%lld, %lld) of inode 0x%llx after a short write: %d",
 				   start, end, NTFS_I(inode)->mft_no, err);
 			NVolSetErrors(vol);
-			ntfs_set_partial(NTFS_I(inode), start);
+			ntfs_set_partial(NTFS_I(inode), start, start + 1);
 			/* the write returns the bytes copied; let fsync() see it */
 			mapping_set_error(inode->i_mapping, err);
 		}
@@ -1220,7 +1227,7 @@ static void ntfs_write_delalloc_release(struct inode *inode, loff_t pos,
 	if (vol->cluster_size > PAGE_SIZE &&
 	    !(stop & vol->cluster_size_mask) &&
 	    ntfs_pos_is_delalloc(inode, stop))
-		ntfs_set_partial(NTFS_I(inode), stop + 1);
+		ntfs_set_partial(NTFS_I(inode), stop, stop + 1);
 	filemap_invalidate_unlock(inode->i_mapping);
 }
 

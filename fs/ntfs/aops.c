@@ -368,7 +368,8 @@ out:
 static int ntfs_error_remove_folio(struct address_space *mapping,
 				   struct folio *folio)
 {
-	ntfs_set_partial(NTFS_I(mapping->host), folio_next_pos(folio));
+	ntfs_set_partial(NTFS_I(mapping->host), folio_pos(folio),
+			 folio_next_pos(folio));
 	return generic_error_remove_folio(mapping, folio);
 }
 

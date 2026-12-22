@@ -4588,7 +4588,8 @@ void ntfs_attr_punch_delalloc(struct ntfs_inode *ni, s64 start_vcn, s64 len)
 				ntfs_error(ni->vol->sb,
 					   "Failed to drop delalloc run at vcn 0x%llx: %ld",
 					   vcn, PTR_ERR(new_rl));
-				ntfs_set_partial(ni, ntfs_cluster_to_bytes(ni->vol, run_end));
+				ntfs_set_partial(ni, ntfs_cluster_to_bytes(ni->vol, vcn),
+						 ntfs_cluster_to_bytes(ni->vol, run_end));
 				vcn = run_end;
 				rl++;
 				continue;
@@ -6134,6 +6135,9 @@ int ntfs_non_resident_attr_insert_range(struct ntfs_inode *ni, s64 start_vcn, s6
 		/* A shrink does not lower it, so it can be past the allocation. */
 		ni->partial_end = min(ni->partial_end, ni->allocated_size) +
 				  ntfs_cluster_to_bytes(vol, len);
+	if (ni->partial_start >= ntfs_cluster_to_bytes(vol, start_vcn))
+		ni->partial_start = min(ni->partial_start, ni->allocated_size) +
+				    ntfs_cluster_to_bytes(vol, len);
 	write_unlock_irqrestore(&ni->size_lock, flags);
 
 	ni->allocated_size += ntfs_cluster_to_bytes(vol, len);
@@ -6173,6 +6177,7 @@ int ntfs_non_resident_attr_collapse_range(struct ntfs_inode *ni, s64 start_vcn, 
 	struct ntfs_volume *vol = ni->vol;
 	struct runlist_element *punch_rl, *rl;
 	struct ntfs_attr_search_ctx *ctx = NULL;
+	unsigned long flags;
 	s64 end_vcn;
 	int dst_cnt;
 	int ret;
@@ -6211,6 +6216,11 @@ int ntfs_non_resident_attr_collapse_range(struct ntfs_inode *ni, s64 start_vcn, 
 	ni->runlist.count = new_rl_cnt;
 	/* A failed writeback leaves delalloc runs behind. */
 	ntfs_release_delalloc_runs(ni, punch_rl, 0);
+	/* Those after the range move down, as low as its start. */
+	write_lock_irqsave(&ni->size_lock, flags);
+	ni->partial_start = min(ni->partial_start,
+				ntfs_cluster_to_bytes(vol, start_vcn));
+	write_unlock_irqrestore(&ni->size_lock, flags);
 
 	ni->allocated_size -= ntfs_cluster_to_bytes(vol, len);
 	if (ni->data_size > ntfs_cluster_to_bytes(vol, start_vcn)) {
