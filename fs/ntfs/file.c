@@ -847,24 +847,35 @@ static const struct iomap_dio_ops ntfs_write_dio_ops = {
 };
 
 /*
- * The rest of a direct append is written through the page cache: raise the
- * sizes that ntfs_file_write_iter() left for ->end_io() before the copy, as it
- * does for a buffered write.
+ * The rest of a direct write goes through the page cache.  Do before the copy
+ * what ntfs_file_write_iter() does for a buffered write, but not for a direct
+ * one: zero the rest of the cluster of the old initialized size, and raise
+ * the sizes of an append, which it left for ->end_io().
  */
-static int ntfs_dio_append_to_buffered(struct kiocb *iocb,
-				       struct iov_iter *from)
+static int ntfs_dio_to_buffered(struct kiocb *iocb, struct iov_iter *from,
+				loff_t old_init_size)
 {
 	struct inode *vi = file_inode(iocb->ki_filp);
+	struct ntfs_inode *ni = NTFS_I(vi);
 	loff_t end = iocb->ki_pos + iov_iter_count(from);
-	int err;
+	loff_t zero_start = max(old_init_size, iocb->ki_pos);
+	loff_t zero_end = min3(round_up(old_init_size, ni->vol->cluster_size),
+			       end, ni->initialized_size);
+	int err = 0;
 
-	if (i_size_read(vi) >= end)
-		return 0;
+	if (zero_start < zero_end) {
+		filemap_invalidate_lock(vi->i_mapping);
+		err = ntfs_zero_range_unkillable(vi, zero_start,
+						 zero_end - zero_start);
+		filemap_invalidate_unlock(vi->i_mapping);
+	}
+	if (err || i_size_read(vi) >= end)
+		return err;
 
 	filemap_invalidate_lock(vi->i_mapping);
 	ntfs_pagecache_zero_eof(vi, end);
 	i_size_write(vi, end);
-	err = __ntfs_extend_initialized_size(vi, iocb->ki_pos, end);
+	err = __ntfs_extend_initialized_size(vi, iocb->ki_pos, end, false);
 	filemap_invalidate_unlock(vi->i_mapping);
 	return err;
 }
@@ -898,12 +909,14 @@ static bool ntfs_range_is_allocated(struct ntfs_inode *ni, loff_t pos,
 }
 
 static ssize_t ntfs_dio_write_iter(struct kiocb *iocb, struct iov_iter *from,
-				   unsigned int dio_flags)
+				   loff_t old_init_size)
 {
 	ssize_t ret;
 
 	ret = iomap_dio_rw(iocb, from, ntfs_dio_iomap_next,
-			&ntfs_write_dio_ops, dio_flags, NULL, 0);
+			&ntfs_write_dio_ops,
+			iocb->ki_pos + iov_iter_count(from) > old_init_size ?
+			IOMAP_DIO_FORCE_WAIT : 0, NULL, 0);
 	if (ret == -ENOTBLK)
 		ret = 0;
 	else if (ret < 0)
@@ -931,7 +944,7 @@ static ssize_t ntfs_dio_write_iter(struct kiocb *iocb, struct iov_iter *from,
 		 */
 		inode_dio_wait(file_inode(iocb->ki_filp));
 
-		written = ntfs_dio_append_to_buffered(iocb, from);
+		written = ntfs_dio_to_buffered(iocb, from, old_init_size);
 		if (!written)
 			written = ntfs_file_buffered_write(iocb, from);
 		/*
@@ -1351,13 +1364,14 @@ ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			i_size_write(vi, new_size);
 		if (!ret && NInoNonResident(ni) && !NInoCompressed(ni) &&
 		    end > old_init_size)
-			ret = __ntfs_extend_initialized_size(vi, pos, new_size);
+			ret = __ntfs_extend_initialized_size(vi, pos, new_size,
+							     direct);
 		filemap_invalidate_unlock(vi->i_mapping);
 		if (ret < 0)
 			goto out;
 	} else if (NInoNonResident(ni) && !NInoCompressed(ni) &&
 		   end > old_init_size) {
-		ret = ntfs_extend_initialized_size(vi, pos, end);
+		ret = ntfs_extend_initialized_size(vi, pos, end, direct);
 		if (ret < 0)
 			goto out;
 	}
@@ -1378,8 +1392,7 @@ ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	 * rollback.  Wait for such a write to complete.
 	 */
 	if (direct)
-		ret = ntfs_dio_write_iter(iocb, from, end > old_init_size ?
-					  IOMAP_DIO_FORCE_WAIT : 0);
+		ret = ntfs_dio_write_iter(iocb, from, old_init_size);
 	else
 		ret = ntfs_file_buffered_write(iocb, from);
 out:
@@ -1460,7 +1473,7 @@ int ntfs_file_mmap_prepare(struct vm_area_desc *desc)
 			   from + desc->end - desc->start);
 
 		if (NTFS_I(inode)->initialized_size < to) {
-			err = ntfs_extend_initialized_size(inode, to, to);
+			err = ntfs_extend_initialized_size(inode, to, to, false);
 			if (err)
 				return err;
 		}
