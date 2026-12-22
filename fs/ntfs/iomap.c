@@ -195,7 +195,8 @@ static u64 ntfs_alloc_cookie(struct ntfs_inode *ni)
  * A stale mapping ends like a short write (->iomap_end() releases what was
  * not copied) and the rest of the write is mapped again.
  */
-static bool ntfs_iomap_valid(struct inode *inode, const struct iomap *iomap)
+static bool __ntfs_iomap_valid(struct inode *inode, const struct iomap *iomap,
+			       bool copy)
 {
 	struct ntfs_inode *ni = NTFS_I(inode);
 	struct ntfs_volume *vol = ni->vol;
@@ -212,15 +213,15 @@ static bool ntfs_iomap_valid(struct inode *inode, const struct iomap *iomap)
 	start = iomap->offset;
 	/*
 	 * Writeback may allocate the clusters this write has copied into
-	 * already; only those from the one the copy is in on matter.  While
-	 * the gap before the write is zeroed, the copy is not in this mapping.
+	 * already; only those from the one the copy is in on matter.
 	 */
-	read_lock_irqsave(&ni->size_lock, flags);
-	if (ni->uncopied_start < ni->uncopied_end &&
-	    ni->uncopied_start > start &&
-	    ni->uncopied_start < iomap->offset + iomap->length)
-		start = ni->uncopied_start;
-	read_unlock_irqrestore(&ni->size_lock, flags);
+	if (copy) {
+		read_lock_irqsave(&ni->size_lock, flags);
+		if (ni->uncopied_start < ni->uncopied_end &&
+		    ni->uncopied_start < iomap->offset + iomap->length)
+			start = max(start, ni->uncopied_start);
+		read_unlock_irqrestore(&ni->size_lock, flags);
+	}
 	vcn = ntfs_bytes_to_cluster(vol, start);
 	end = ntfs_bytes_to_cluster(vol, round_up(iomap->offset + iomap->length,
 						  vol->cluster_size));
@@ -237,6 +238,16 @@ static bool ntfs_iomap_valid(struct inode *inode, const struct iomap *iomap)
 	return valid;
 }
 
+static bool ntfs_iomap_valid(struct inode *inode, const struct iomap *iomap)
+{
+	return __ntfs_iomap_valid(inode, iomap, false);
+}
+
+static bool ntfs_iomap_copy_valid(struct inode *inode, const struct iomap *iomap)
+{
+	return __ntfs_iomap_valid(inode, iomap, true);
+}
+
 const struct iomap_write_ops ntfs_iomap_folio_ops = {
 	.put_folio = ntfs_iomap_put_folio,
 	.iomap_valid = ntfs_iomap_valid,
@@ -245,7 +256,7 @@ const struct iomap_write_ops ntfs_iomap_folio_ops = {
 /* For the copy of a buffered write, which moves its uncopied range. */
 static const struct iomap_write_ops ntfs_iomap_copy_ops = {
 	.put_folio = ntfs_iomap_put_copied_folio,
-	.iomap_valid = ntfs_iomap_valid,
+	.iomap_valid = ntfs_iomap_copy_valid,
 };
 
 static int ntfs_read_iomap_begin_resident(struct inode *inode, loff_t offset, loff_t length,
