@@ -2068,7 +2068,7 @@ static int __ntfs_attr_make_non_resident(struct ntfs_inode *ni, const u32 data_s
 	else
 		base_ni = ni->ext.base_ntfs_ino;
 	/* ntfs_compress_write() writes its pages itself: leave none dirty. */
-	sync = NInoCompressed(ni) ||
+	sync = false ||
 		(NInoAttr(ni) && (!vi->i_nlink || !VFS_I(base_ni)->i_nlink) &&
 		 !ntfs_inode_is_named_stream(ni));
 	m = map_mft_record(base_ni);
