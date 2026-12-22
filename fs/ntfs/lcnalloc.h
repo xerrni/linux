@@ -33,6 +33,7 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol,
 		const bool is_extension,
 		const bool is_contig,
 		const bool is_dealloc);
+int ntfs_cluster_alloc_at(struct ntfs_volume *vol, s64 lcn, s64 count);
 s64 __ntfs_cluster_free(struct ntfs_inode *ni, const s64 start_vcn,
 		s64 count, struct ntfs_attr_search_ctx *ctx, const bool is_rollback);
 
