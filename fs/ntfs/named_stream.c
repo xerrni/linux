@@ -61,7 +61,8 @@ int ntfs_check_stream_name(const __le16 *name, unsigned int name_len)
  * @vi: inode representing a named stream
  *
  * Synchronize ownership, mode, flags, timestamps, and generation with the
- * base inode. Stream size and allocation remain specific to the stream.
+ * base inode. Stream size and allocation remain specific to the stream, and so
+ * does being a swap file.
  */
 void ntfs_stream_inode_refresh(struct inode *vi)
 {
@@ -75,7 +76,7 @@ void ntfs_stream_inode_refresh(struct inode *vi)
 	vi->i_uid = base_vi->i_uid;
 	vi->i_gid = base_vi->i_gid;
 	vi->i_mode = (base_vi->i_mode & ~S_IFMT) | S_IFREG;
-	vi->i_flags = base_vi->i_flags;
+	inode_set_flags(vi, base_vi->i_flags & ~S_SWAPFILE, ~S_SWAPFILE);
 	inode_set_mtime_to_ts(vi, inode_get_mtime(base_vi));
 	inode_set_ctime_to_ts(vi, inode_get_ctime(base_vi));
 	inode_set_atime_to_ts(vi, inode_get_atime(base_vi));

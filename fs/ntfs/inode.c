@@ -1432,7 +1432,7 @@ static int ntfs_read_locked_attr_inode(struct inode *base_vi, struct inode *vi)
 	vi->i_mode = base_vi->i_mode & ~S_IFMT;
 	if (ni->type == AT_DATA && ni->name_len) {
 		vi->i_mode |= S_IFREG;
-		vi->i_flags = base_vi->i_flags;
+		vi->i_flags = base_vi->i_flags & ~S_SWAPFILE;
 	}
 
 	m = map_mft_record(base_ni);
