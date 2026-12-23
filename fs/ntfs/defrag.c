@@ -32,6 +32,7 @@
 #include "lcnalloc.h"
 #include "mft.h"
 #include "ntfs.h"
+#include "stream.h"
 
 /* The most that is moved while the file is locked. */
 #define NTFS_MOVE_CHUNK		SZ_16M
@@ -427,9 +428,16 @@ out:
 static int ntfs_move_check_inode(struct ntfs_inode *ni)
 {
 	struct inode *vi = VFS_I(ni);
+	int err;
 
 	if (NVolShutdown(ni->vol) || NVolErrors(ni->vol))
 		return -EIO;
+	/* This also brings the flags of the base inode up to date. */
+	if (ntfs_inode_is_named_stream(ni)) {
+		err = ntfs_stream_validate_for_mutation(vi, false);
+		if (err)
+			return err == -ENOENT ? -ESTALE : err;
+	}
 	if (!S_ISREG(vi->i_mode))
 		return -EINVAL;
 	/* System files can be visible, see the show_sys_files option. */
