@@ -409,8 +409,10 @@ static int ntfs_non_resident_dealloc_clusters(struct ntfs_inode *ni)
 	}
 
 	while ((err = ntfs_attrs_walk(actx)) == 0) {
+		/* A dirty runlist covers the unnamed data only, not the streams. */
 		if (actx->attr->non_resident &&
-				(!NInoRunlistDirty(ni) || actx->attr->type != AT_DATA)) {
+		    (!NInoRunlistDirty(ni) || actx->attr->type != AT_DATA ||
+		     actx->attr->name_length)) {
 			struct runlist_element *rl;
 			size_t new_rl_count;
 
