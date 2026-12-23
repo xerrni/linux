@@ -95,7 +95,8 @@ enum ntfs_inode_mutex_lock_class {
  *   belongs.
  * @i_dealloc_clusters: delayed allocated clusters.
  * @alloc_seq: bumped under the runlist lock whenever clusters are allocated
- *   for a hole or delalloc run; a buffered write's ->iomap_valid() uses it.
+ *   for a hole or delalloc run, or mapped clusters are freed or change place,
+ *   see ntfs_iomap_valid() and ntfs_writeback_range().
  * @uncopied_start: start of the range that the buffered or direct write in
  *   progress has not written yet, see ntfs_writeback_limit().  Guarded by
  *   @size_lock.
@@ -404,5 +405,12 @@ int ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 void ntfs_set_vfs_operations(struct inode *inode, mode_t mode, dev_t dev);
 struct folio *ntfs_get_locked_folio(struct address_space *mapping,
 		pgoff_t index, pgoff_t end_index, struct file_ra_state *ra);
+
+/* Iomaps made before this may be stale; see @alloc_seq. */
+static inline void ntfs_bump_alloc_seq(struct ntfs_inode *ni)
+{
+	lockdep_assert_held_write(&ni->runlist.lock);
+	WRITE_ONCE(ni->alloc_seq, ni->alloc_seq + 1);
+}
 
 #endif /* _LINUX_NTFS_INODE_H */
