@@ -476,9 +476,14 @@ struct runlist_element *__ntfs_attr_find_vcn_nolock(struct runlist *runlist, con
 {
 	size_t lower_idx, upper_idx, idx;
 	struct runlist_element *run;
-	int rh = runlist->rl_hint;
+	/*
+	 * Callers that hold the runlist lock shared can look up at the
+	 * same time, and each may store a new hint.
+	 */
+	int rh = READ_ONCE(runlist->rl_hint);
 
-	if (runlist->count <= 1)
+	/* A failed truncation of the runlist drops it but not the count. */
+	if (!runlist->rl || runlist->count <= 1)
 		return ERR_PTR(-ENOENT);
 
 	if (runlist->count - 1 > rh && runlist->rl[rh].vcn <= vcn) {
@@ -493,7 +498,7 @@ struct runlist_element *__ntfs_attr_find_vcn_nolock(struct runlist *runlist, con
 		if (vcn < run->vcn)
 			return ERR_PTR(-ENOENT);
 		else if (vcn < run->vcn + run->length) {
-			runlist->rl_hint = 0;
+			WRITE_ONCE(runlist->rl_hint, 0);
 			return run;
 		}
 
@@ -502,7 +507,7 @@ struct runlist_element *__ntfs_attr_find_vcn_nolock(struct runlist *runlist, con
 
 	run = &runlist->rl[runlist->count - 2];
 	if (vcn >= run->vcn && vcn < run->vcn + run->length) {
-		runlist->rl_hint = runlist->count - 2;
+		WRITE_ONCE(runlist->rl_hint, runlist->count - 2);
 		return run;
 	}
 	if (vcn >= run->vcn + run->length)
@@ -519,7 +524,7 @@ struct runlist_element *__ntfs_attr_find_vcn_nolock(struct runlist *runlist, con
 		else if (vcn >= run->vcn + run->length)
 			lower_idx = idx + 1;
 		else {
-			runlist->rl_hint = idx;
+			WRITE_ONCE(runlist->rl_hint, idx);
 			return run;
 		}
 	}
@@ -3773,6 +3778,26 @@ int ntfs_attr_record_move_away(struct ntfs_attr_search_ctx *ctx, int extra)
 }
 
 /*
+ * Set i_blocks from the allocation of the attribute @ni.  A named stream
+ * reports its own allocation, like ntfs_read_locked_attr_inode() sets it.
+ * The unnamed data stream and the directory index report on @base_ni; what
+ * other attributes ($EA, $ATTRIBUTE_LIST, $BITMAP) use is not part of it.
+ */
+static void ntfs_attr_update_i_blocks(struct ntfs_inode *ni,
+				      struct ntfs_inode *base_ni)
+{
+	struct inode *vi = VFS_I(ntfs_inode_is_named_stream(ni) ? ni : base_ni);
+
+	if (ni->type != AT_DATA && ni->type != AT_INDEX_ALLOCATION)
+		return;
+
+	if (NInoSparse(ni) || NInoCompressed(ni))
+		vi->i_blocks = ni->itype.compressed.size >> 9;
+	else
+		vi->i_blocks = ni->allocated_size >> 9;
+}
+
+/*
  * If we are in the first extent, then set/clean sparse bit,
  * update allocated and compressed size.
  */
@@ -3890,10 +3915,7 @@ static int ntfs_attr_update_meta(struct attr_record *a, struct ntfs_inode *ni,
 		a->data.non_resident.compressed_size = cpu_to_le64(new_compr_size);
 	}
 
-	if (NInoSparse(ni) || NInoCompressed(ni))
-		VFS_I(base_ni)->i_blocks = ni->itype.compressed.size >> 9;
-	else
-		VFS_I(base_ni)->i_blocks = ni->allocated_size >> 9;
+	ntfs_attr_update_i_blocks(ni, base_ni);
 	/*
 	 * Set FILE_NAME dirty flag, to update sparse bit and
 	 * allocated size in the index.
@@ -3957,9 +3979,10 @@ static int __ntfs_attr_update_mapping_pairs(struct ntfs_inode *ni,
 	bool first_updated = false;
 	struct super_block *sb;
 	struct runlist_element *start_rl;
-	unsigned int de_cluster_count = 0;
+	unsigned int de_cluster_count;
 
 retry:
+	de_cluster_count = 0;
 	if (!ni || !ni->runlist.rl)
 		return -EINVAL;
 
@@ -4332,6 +4355,24 @@ int ntfs_attr_update_mapping_pairs(struct ntfs_inode *ni, s64 from_vcn)
 	return ntfs_attr_update_mapping_pairs_locked(ni, from_vcn, NULL);
 }
 
+/* Write the clusters that ntfs_attr_map_cluster() left for later. */
+int ntfs_attr_sync_runlist(struct ntfs_inode *ni)
+{
+	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
+	int err = 0;
+
+	mutex_lock_nested(&base_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
+	down_write(&ni->runlist.lock);
+	if (NInoRunlistDirty(ni)) {
+		err = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
+		if (!err)
+			NInoClearRunlistDirty(ni);
+	}
+	up_write(&ni->runlist.lock);
+	mutex_unlock(&base_ni->mrec_lock);
+	return err;
+}
+
 /*
  * ntfs_attr_make_resident - convert a non-resident to a resident attribute
  * @ni:		open ntfs attribute to make resident
@@ -4444,6 +4485,7 @@ static int ntfs_attr_make_resident(struct ntfs_inode *ni, struct ntfs_attr_searc
 	ni->runlist.rl = NULL;
 	ni->runlist.count = 0;
 	/* Update in-memory struct ntfs_attr. */
+	NInoClearRunlistDirty(ni);
 	NInoClearNonResident(ni);
 	NInoClearCompressed(ni);
 	ni->flags &= ~FILE_ATTR_COMPRESSED;
@@ -4456,6 +4498,139 @@ static int ntfs_attr_make_resident(struct ntfs_inode *ni, struct ntfs_attr_searc
 	ni->itype.compressed.block_size = 0;
 	ni->itype.compressed.block_size_bits = ni->itype.compressed.block_clusters = 0;
 	return 0;
+}
+
+/*
+ * ntfs_release_delalloc_runs - give back the reservation of delalloc runs
+ * @ni:		non-resident ntfs attribute the runs belong to
+ * @rl:		runlist of @ni, or the runs that were taken out of it
+ * @start_vcn:	first vcn of @rl that goes away
+ *
+ * Delayed allocation reserves vol->dirty_clusters for every LCN_DELALLOC
+ * cluster when the buffered write is done and only gives it back when
+ * writeback allocates the clusters.  Runs that a truncate, a hole punch or a
+ * collapse takes out, or that are left in the runlist of an inode that is
+ * evicted, never reach writeback (their dirty folios are dropped from the page
+ * cache), so their reservation has to be released here or it is lost until
+ * unmount.
+ *
+ * The runlist must be locked for writing, except at eviction (see
+ * ntfs_release_delalloc_evicted()).  It need not be mapped completely:
+ * delalloc runs only exist in fragments of the runlist that are mapped.
+ */
+static void ntfs_release_delalloc_runs(struct ntfs_inode *ni,
+				       const struct runlist_element *rl,
+				       s64 start_vcn)
+{
+	s64 nr = 0;
+
+	for (; rl && rl->length; rl++) {
+		if (rl->lcn != LCN_DELALLOC || rl->vcn + rl->length <= start_vcn)
+			continue;
+		nr += rl->vcn + rl->length - max(rl->vcn, start_vcn);
+	}
+	if (!nr)
+		return;
+	ntfs_release_dirty_clusters(ni->vol, nr);
+	ni->i_dealloc_clusters -= min_t(s64, nr, ni->i_dealloc_clusters);
+}
+
+/*
+ * The inode is being evicted, so nobody else can reach its runlist.  Release
+ * without the runlist lock: eviction runs from memory reclaim, and taking the
+ * lock there would make lockdep see reclaim -> runlist lock, while runlist
+ * mapping under the lock can allocate memory.
+ */
+void ntfs_release_delalloc_evicted(struct ntfs_inode *ni)
+{
+	ntfs_release_delalloc_runs(ni, ni->runlist.rl, 0);
+}
+
+/*
+ * Turn the whole run @rl into a hole and merge it with the holes next to it.
+ * This needs no memory. Return the element that has the hole then.
+ */
+static struct runlist_element *ntfs_rl_run_to_hole(struct runlist *runlist,
+						   struct runlist_element *rl)
+{
+	struct runlist_element *end = runlist->rl + runlist->count;
+
+	rl->lcn = LCN_HOLE;
+	if (rl[1].length && rl[1].lcn == LCN_HOLE) {
+		rl->length += rl[1].length;
+		memmove(&rl[1], &rl[2], (end - &rl[2]) * sizeof(*rl));
+		runlist->count--;
+		end--;
+	}
+	if (rl > runlist->rl && rl[-1].lcn == LCN_HOLE) {
+		rl[-1].length += rl->length;
+		memmove(rl, &rl[1], (end - &rl[1]) * sizeof(*rl));
+		runlist->count--;
+		rl--;
+	}
+	return rl;
+}
+
+/*
+ * Turn the LCN_DELALLOC parts of [@start_vcn, @start_vcn + @len) back into
+ * holes and give back their reservation, when no dirty folio covers them and
+ * writeback would never allocate them.  They are holes on disk, so the mapping
+ * pairs need no update.  Writeback zeroes the clusters of a run that cannot be
+ * dropped.
+ *
+ * The caller holds the mrec_lock of the base inode and the runlist lock for
+ * writing.
+ */
+void ntfs_attr_punch_delalloc(struct ntfs_inode *ni, s64 start_vcn, s64 len)
+{
+	struct runlist_element *rl, *new_rl, *punch_rl;
+	s64 vcn = start_vcn, end_vcn = start_vcn + len, run_end;
+	size_t new_rl_count;
+
+	lockdep_assert_held_write(&ni->runlist.lock);
+
+	/* A part of the runlist that is not mapped has no delalloc runs. */
+	rl = __ntfs_attr_find_vcn_nolock(&ni->runlist, start_vcn);
+	if (IS_ERR(rl))
+		return;
+	while (vcn < end_vcn && rl->length) {
+		run_end = min(rl->vcn + rl->length, end_vcn);
+		if (run_end <= vcn || rl->lcn != LCN_DELALLOC) {
+			vcn = max(vcn, run_end);
+			rl++;
+			continue;
+		}
+
+		if (vcn == rl->vcn && run_end == rl->vcn + rl->length) {
+			rl = ntfs_rl_run_to_hole(&ni->runlist, rl);
+		} else {
+			new_rl = ntfs_rl_punch_hole_keep_dst(ni->runlist.rl,
+							     (int)ni->runlist.count,
+							     vcn, run_end - vcn,
+							     &punch_rl,
+							     &new_rl_count);
+			if (IS_ERR(new_rl)) {
+				ntfs_error(ni->vol->sb,
+					   "Failed to drop delalloc run at vcn 0x%llx: %ld",
+					   vcn, PTR_ERR(new_rl));
+				ntfs_set_partial(ni, ntfs_cluster_to_bytes(ni->vol, vcn),
+						 ntfs_cluster_to_bytes(ni->vol, run_end));
+				vcn = run_end;
+				rl++;
+				continue;
+			}
+			kvfree(punch_rl);
+			kvfree(ni->runlist.rl);
+			ni->runlist.rl = new_rl;
+			ni->runlist.count = new_rl_count;
+			rl = new_rl;
+		}
+
+		ntfs_release_dirty_clusters(ni->vol, run_end - vcn);
+		ni->i_dealloc_clusters -= min_t(s64, run_end - vcn,
+						ni->i_dealloc_clusters);
+		vcn = run_end;
+	}
 }
 
 /*
@@ -4607,12 +4782,18 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni,
 		}
 		ntfs_attr_put_search_ctx(ctx);
 
+		ntfs_release_delalloc_runs(ni, ni->runlist.rl, first_free_vcn);
+
 		/* Truncate the runlist itself. */
 		if (ntfs_rl_truncate_nolock(vol, &ni->runlist, first_free_vcn)) {
 			/*
 			 * Failed to truncate the runlist, so just throw it
-			 * away, it will be mapped afresh on next use.
+			 * away, it will be mapped afresh on next use.  Its
+			 * delalloc runs go with it: give back what is still
+			 * reserved for them.
 			 */
+			ntfs_release_dirty_clusters(vol, ni->i_dealloc_clusters);
+			ni->i_dealloc_clusters = 0;
 			kvfree(ni->runlist.rl);
 			ni->runlist.rl = NULL;
 			ntfs_error(vol->sb, "Eeek! Run list truncation failed.\n");
@@ -4623,14 +4804,21 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni,
 		/* Prepare to mapping pairs update. */
 		ni->allocated_size = ntfs_cluster_to_bytes(vol, first_free_vcn);
 
+		/*
+		 * compressed.size can lag behind the clusters a write fault
+		 * allocated without a mapping pairs update; leave i_blocks
+		 * alone then, until ntfs_attr_update_meta() recounts it.
+		 */
 		if (NInoSparse(ni) || NInoCompressed(ni)) {
 			if (nr_freed_clusters) {
 				ni->itype.compressed.size -=
-					ntfs_cluster_to_bytes(vol, nr_freed_clusters);
-				VFS_I(base_ni)->i_blocks = ni->itype.compressed.size >> 9;
+					ntfs_cluster_to_bytes(vol,
+							      nr_freed_clusters);
+				ntfs_attr_update_i_blocks(ni, base_ni);
 			}
-		} else
-			VFS_I(base_ni)->i_blocks = ni->allocated_size >> 9;
+		} else {
+			ntfs_attr_update_i_blocks(ni, base_ni);
+		}
 
 		/* Write mapping pairs for new runlist. */
 		err = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
@@ -5007,11 +5195,9 @@ rollback_locked:
 			NVolSetErrors(vol);
 		}
 
-		if (NInoSparse(ni) || NInoCompressed(ni)) {
+		if (NInoSparse(ni) || NInoCompressed(ni))
 			ni->itype.compressed.size =  org_compressed_size;
-			VFS_I(base_ni)->i_blocks = ni->itype.compressed.size >> 9;
-		} else
-			VFS_I(base_ni)->i_blocks = ni->allocated_size >> 9;
+		ntfs_attr_update_i_blocks(ni, base_ni);
 	}
 	if (!runlist_locked)
 		up_write(&ni->runlist.lock);
@@ -5376,6 +5562,7 @@ int __ntfs_attr_truncate_vfs(struct ntfs_inode *ni, const s64 newsize,
 	return err;
 }
 
+/* The caller updates i_size. */
 int ntfs_attr_expand_locked(struct ntfs_inode *ni, const s64 newsize,
 			    const s64 prealloc_size,
 			   struct ntfs_inode *locked_ni)
@@ -5416,8 +5603,6 @@ int ntfs_attr_expand_locked(struct ntfs_inode *ni, const s64 newsize,
 		err = ntfs_resident_attr_resize(ni, newsize, prealloc_size,
 						NVolDisableSparse(ni->vol) ?
 						HOLES_NO : HOLES_OK);
-	if (!err)
-		i_size_write(VFS_I(ni), newsize);
 	ntfs_debug("Return status %d\n", err);
 	return err;
 }
@@ -5513,9 +5698,22 @@ int ntfs_attr_truncate(struct ntfs_inode *ni, const s64 newsize)
 				    HOLES_NO : HOLES_OK);
 }
 
+/*
+ * The allocator has taken the reservation of a delalloc run whose clusters
+ * are about to be freed again, the run staying delalloc: hold the
+ * reservation again first, so that no other writer can reserve the freed
+ * clusters in between.
+ */
+static void ntfs_map_cluster_rehold(struct ntfs_volume *vol, bool was_delalloc,
+				    s64 clu_count)
+{
+	if (was_delalloc)
+		ntfs_hold_dirty_clusters(vol, clu_count);
+}
+
 int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 		s64 *lcn_count, s64 max_clu_count, bool *balloc, bool update_mp,
-		bool skip_holes)
+		bool skip_holes, bool zero_new)
 {
 	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
 	struct ntfs_volume *vol = ni->vol;
@@ -5524,6 +5722,7 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 	struct runlist_element *old_rl = NULL;
 	s64 vcn = vcn_start, lcn, clu_count;
 	s64 lcn_seek_from = -1;
+	bool was_delalloc;
 	int err = 0;
 	size_t new_rl_count, old_rl_count;
 
@@ -5572,6 +5771,11 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 		goto out;
 	}
 
+	/* The zeroing holds the locks, so do not zero too much. */
+	if (zero_new)
+		clu_count = min_t(s64, clu_count,
+				  max(SZ_16M >> vol->cluster_size_bits, 1));
+
 	/* Search backwards to find the best lcn to start seek from. */
 	rlc = rl;
 	while (rlc->vcn) {
@@ -5605,8 +5809,15 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 		}
 	}
 
+	/*
+	 * Only a delayed-allocation run holds a reservation in
+	 * vol->dirty_clusters for the allocator to consume.  Holes filled by
+	 * fallocate(), direct I/O or page_mkwrite() have none and must leave
+	 * the reservations of other writers alone.
+	 */
+	was_delalloc = lcn == LCN_DELALLOC;
 	rlc = ntfs_cluster_alloc(vol, vcn, clu_count, lcn_seek_from, DATA_ZONE,
-			false, true, true);
+			false, true, was_delalloc);
 	if (IS_ERR(rlc)) {
 		err = PTR_ERR(rlc);
 		goto out;
@@ -5615,11 +5826,32 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 	WARN_ON(rlc->vcn != vcn);
 	lcn = rlc->lcn;
 	clu_count = rlc->length;
+	/*
+	 * Zero the clusters before the runlist shows them: from then on
+	 * readers map them, and they must not see what the clusters held
+	 * before.
+	 */
+	if (zero_new) {
+		err = ntfs_dio_zero_range(VFS_I(ni),
+					  ntfs_cluster_to_bytes(vol, lcn),
+					  ntfs_cluster_to_bytes(vol, clu_count));
+		if (err) {
+			ntfs_map_cluster_rehold(vol, was_delalloc, clu_count);
+			if (ntfs_cluster_free_from_rl(vol, rlc)) {
+				ntfs_error(vol->sb,
+					   "Failed to free clusters that could not be zeroed.");
+				NVolSetErrors(vol);
+			}
+			kvfree(rlc);
+			goto out;
+		}
+	}
 	old_rl_count = ni->runlist.count;
 	old_rl = kmemdup(ni->runlist.rl,
 			 old_rl_count * sizeof(*old_rl), GFP_NOFS);
 	if (!old_rl) {
 		err = -ENOMEM;
+		ntfs_map_cluster_rehold(vol, was_delalloc, clu_count);
 		if (ntfs_cluster_free_from_rl(vol, rlc)) {
 			ntfs_error(vol->sb,
 				   "Failed to free cluster allocation after runlist backup failure.");
@@ -5633,6 +5865,7 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 	if (IS_ERR(rl)) {
 		ntfs_error(vol->sb, "Failed to merge runlists");
 		err = PTR_ERR(rl);
+		ntfs_map_cluster_rehold(vol, was_delalloc, clu_count);
 		if (ntfs_cluster_free_from_rl(vol, rlc))
 			ntfs_error(vol->sb, "Failed to free hot clusters.");
 		kvfree(rlc);
@@ -5640,6 +5873,8 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 	}
 	ni->runlist.rl = rl;
 	ni->runlist.count = new_rl_count;
+	/* Delalloc mappings of buffered writes in flight go stale. */
+	WRITE_ONCE(ni->alloc_seq, ni->alloc_seq + 1);
 
 	if (!update_mp) {
 		u64 free = atomic64_read(&vol->free_clusters) * 100;
@@ -5655,11 +5890,22 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 		if (err) {
 			s64 freed;
 
+			ntfs_map_cluster_rehold(vol, was_delalloc, clu_count);
 			freed = ntfs_cluster_free(ni, vcn, clu_count, ctx);
 			if (freed < 0 || freed != clu_count) {
 				ntfs_error(vol->sb,
 					   "Failed to free cluster allocation. Leaving inconsistent metadata.\n");
 				NVolSetErrors(vol);
+				/*
+				 * The run keeps its clusters: drop the hold again,
+				 * and they are no longer delalloc.
+				 */
+				if (was_delalloc) {
+					ntfs_release_dirty_clusters(vol, clu_count);
+					ni->i_dealloc_clusters -=
+						min_t(s64, clu_count,
+						      ni->i_dealloc_clusters);
+				}
 				goto out;
 			}
 
@@ -5677,9 +5923,17 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 					   "Failed to restore mapping pairs after allocation rollback.\n");
 				NVolSetErrors(vol);
 			}
+			goto out;
 		}
 	} else {
 		VFS_I(ni)->i_blocks += clu_count << (vol->cluster_size_bits - 9);
+		/*
+		 * Rewriting the mapping pairs above recounts
+		 * i_dealloc_clusters, so only this path takes the run out.
+		 */
+		if (was_delalloc)
+			ni->i_dealloc_clusters -= min_t(s64, clu_count,
+							ni->i_dealloc_clusters);
 		NInoSetRunlistDirty(ni);
 		mark_mft_record_dirty(base_ni);
 	}
@@ -5733,6 +5987,7 @@ int ntfs_attr_rm(struct ntfs_inode *ni)
 				"Failed to free cluster allocation. Leaving inconstant metadata.\n");
 		}
 		ntfs_attr_put_search_ctx(ctx);
+		NInoClearRunlistDirty(ni);
 	}
 
 	/* Search for attribute extents and remove them all. */
@@ -5904,6 +6159,7 @@ int ntfs_non_resident_attr_insert_range(struct ntfs_inode *ni, s64 start_vcn, s6
 	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
 	struct ntfs_volume *vol = ni->vol;
 	struct ntfs_attr_search_ctx *ctx;
+	unsigned long flags;
 	int ret;
 
 	if (ni->type != AT_DATA)
@@ -5919,6 +6175,15 @@ int ntfs_non_resident_attr_insert_range(struct ntfs_inode *ni, s64 start_vcn, s6
 		up_write(&ni->runlist.lock);
 		return ret;
 	}
+	write_lock_irqsave(&ni->size_lock, flags);
+	if (ni->partial_end > ntfs_cluster_to_bytes(vol, start_vcn))
+		/* A shrink does not lower it, so it can be past the allocation. */
+		ni->partial_end = min(ni->partial_end, ni->allocated_size) +
+				  ntfs_cluster_to_bytes(vol, len);
+	if (ni->partial_start >= ntfs_cluster_to_bytes(vol, start_vcn))
+		ni->partial_start = min(ni->partial_start, ni->allocated_size) +
+				    ntfs_cluster_to_bytes(vol, len);
+	write_unlock_irqrestore(&ni->size_lock, flags);
 
 	ni->allocated_size += ntfs_cluster_to_bytes(vol, len);
 	ni->data_size += ntfs_cluster_to_bytes(vol, len);
@@ -5957,6 +6222,7 @@ int ntfs_non_resident_attr_collapse_range(struct ntfs_inode *ni, s64 start_vcn, 
 	struct ntfs_volume *vol = ni->vol;
 	struct runlist_element *punch_rl, *rl;
 	struct ntfs_attr_search_ctx *ctx = NULL;
+	unsigned long flags;
 	s64 end_vcn;
 	int dst_cnt;
 	int ret;
@@ -5993,6 +6259,13 @@ int ntfs_non_resident_attr_collapse_range(struct ntfs_inode *ni, s64 start_vcn, 
 	}
 	ni->runlist.rl = rl;
 	ni->runlist.count = new_rl_cnt;
+	/* A failed writeback leaves delalloc runs behind. */
+	ntfs_release_delalloc_runs(ni, punch_rl, 0);
+	/* Those after the range move down, as low as its start. */
+	write_lock_irqsave(&ni->size_lock, flags);
+	ni->partial_start = min_t(loff_t, ni->partial_start,
+				  ntfs_cluster_to_bytes(vol, start_vcn));
+	write_unlock_irqrestore(&ni->size_lock, flags);
 
 	ni->allocated_size -= ntfs_cluster_to_bytes(vol, len);
 	if (ni->data_size > ntfs_cluster_to_bytes(vol, start_vcn)) {
@@ -6112,6 +6385,8 @@ int ntfs_attr_replace_clusters(struct ntfs_inode *ni, s64 vcn, s64 len,
 	err = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
 	if (err)
 		goto restore;
+	/* A failed writeback leaves delalloc runs behind. */
+	ntfs_release_delalloc_runs(ni, punch_rl, 0);
 	up_write(&ni->runlist.lock);
 	kvfree(old_rl);
 
@@ -6256,8 +6531,10 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 	vcn_uninit = min_t(s64, vcn_uninit, vcn_end);
 
 	/*
-	 * we have to allocate clusters for holes and delayed within initialized_size,
-	 * and zero out the clusters only for the holes.
+	 * Allocate clusters for the holes within initialized_size and zero
+	 * them.  They are zeroed before the runlist shows them, with the
+	 * runlist locked, so a large hole is filled in steps.  Delalloc runs
+	 * keep their reservation.
 	 */
 	vcn = vcn_start;
 	while (vcn < vcn_uninit) {
@@ -6289,20 +6566,12 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 						NTFS_INODE_MUTEX_NORMAL);
 				down_write(&ni->runlist.lock);
 				err = ntfs_attr_map_cluster(ni, vcn, &lcn, &alloc_cnt,
-							    try_alloc_cnt, &balloc, false, false);
+							    try_alloc_cnt, &balloc,
+							    false, false, true);
 				up_write(&ni->runlist.lock);
 				mutex_unlock(&base_ni->mrec_lock);
 				if (err)
 					goto out;
-
-				if (balloc) {
-					err = ntfs_dio_zero_range(VFS_I(ni),
-								  lcn << vol->cluster_size_bits,
-								  alloc_cnt <<
-								  vol->cluster_size_bits);
-					if (err)
-						goto out;
-				}
 
 				if (fatal_signal_pending(current))
 					goto signal_out;
@@ -6322,7 +6591,8 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 		mutex_lock_nested(&base_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
 		down_write(&ni->runlist.lock);
 		err = ntfs_attr_map_cluster(ni, vcn, &lcn, &alloc_cnt,
-					    try_alloc_cnt, &balloc, false, false);
+					    try_alloc_cnt, &balloc, false,
+					    false, false);
 		up_write(&ni->runlist.lock);
 		mutex_unlock(&base_ni->mrec_lock);
 		if (err || fatal_signal_pending(current))
@@ -6333,16 +6603,22 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 		cond_resched();
 	}
 
+	goto out;
+signal_out:
+	if (!err)
+		err = -EINTR;
+out:
+	/* Also after an error: the steps before it have added clusters. */
 	if (NInoRunlistDirty(ni)) {
-		mutex_lock_nested(&base_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-		down_write(&ni->runlist.lock);
-		err = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
-		if (err)
+		int err2 = ntfs_attr_sync_runlist(ni);
+
+		if (err2) {
 			ntfs_error(ni->vol->sb, "Updating mapping pairs failed");
-		else
-			NInoClearRunlistDirty(ni);
-		up_write(&ni->runlist.lock);
-		mutex_unlock(&base_ni->mrec_lock);
+			/* Writing the inode tries it again. */
+			mark_inode_dirty(VFS_I(ni));
+		}
+		if (!err)
+			err = err2;
 	}
 	return err;
 out_unmap:
@@ -6350,10 +6626,5 @@ out_unmap:
 		ntfs_attr_put_search_ctx(ctx);
 	unmap_mft_record(base_ni);
 	mutex_unlock(&base_ni->mrec_lock);
-out:
 	return err >= 0 ? 0 : err;
-signal_out:
-	if (!err)
-		err = -EINTR;
-	goto out;
 }
