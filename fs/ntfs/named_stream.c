@@ -5,6 +5,7 @@
  * Copyright (c) 2026 LG Electronics Co., Ltd.
  */
 
+#include <linux/compat.h>
 #include <linux/file.h>
 #include <linux/namei.h>
 #include <linux/overflow.h>
@@ -1841,6 +1842,14 @@ out_free:
 	return ret;
 }
 
+static long ntfs_stream_file_ioctl(struct file *filp, unsigned int cmd,
+				   unsigned long arg)
+{
+	if (cmd == NTFS_IOC_MOVE_RANGE)
+		return ntfs_ioctl_move_range(filp, (void __user *)arg);
+	return -ENOTTY;
+}
+
 const struct file_operations ntfs_stream_file_ops = {
 	.llseek		= ntfs_file_llseek,
 	.read_iter	= ntfs_file_read_iter,
@@ -1852,6 +1861,8 @@ const struct file_operations ntfs_stream_file_ops = {
 	.release	= ntfs_stream_file_release,
 	.splice_read	= ntfs_file_splice_read,
 	.splice_write	= iter_file_splice_write,
+	.unlocked_ioctl	= ntfs_stream_file_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
 };
 
 const struct inode_operations ntfs_stream_inode_ops = {
