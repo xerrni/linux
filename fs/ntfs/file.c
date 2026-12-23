@@ -807,6 +807,10 @@ static int ntfs_file_write_dio_end_io(struct kiocb *iocb, ssize_t size,
 		bool append = i_size_read(inode) < end;
 		unsigned long flags;
 
+		/* Before iomap drops the zeroes that reads cached meanwhile. */
+		if (ni->uncopied_end)
+			ntfs_advance_uncopied(ni, iocb->ki_pos, end);
+
 		read_lock_irqsave(&ni->size_lock, flags);
 		init_size = ni->initialized_size;
 		read_unlock_irqrestore(&ni->size_lock, flags);

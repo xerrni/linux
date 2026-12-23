@@ -100,6 +100,10 @@ enum ntfs_inode_mutex_lock_class {
  *   progress has not written yet, see ntfs_writeback_limit().  Guarded by
  *   @size_lock.
  * @uncopied_end: end of that range; none when not above @uncopied_start.
+ * @stale_start: from here on, clusters in that range were past
+ *   initialized_size before the write, so they can hold old data that reads
+ *   must not return, see ntfs_hide_uncopied().  LLONG_MAX if there are none.
+ *   Guarded by @size_lock.
  * @copy_cookie: state of @alloc_seq when the copy of a buffered write last
  *   found the rest of its mapping good, or 0.  Guarded by the inode lock.
  * @partial_start: a delalloc cluster from this offset on may be dirty in part,
@@ -158,6 +162,7 @@ struct ntfs_inode {
 	unsigned int alloc_seq;
 	loff_t uncopied_start;
 	loff_t uncopied_end;
+	loff_t stale_start;
 	u64 copy_cookie;
 	loff_t partial_start;
 	loff_t partial_end;
