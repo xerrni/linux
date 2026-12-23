@@ -137,6 +137,7 @@ static int ntfs_attrlist_repack(struct inode *attr_vi,
 	down_write(&attr_ni->runlist.lock);
 	attr_ni->runlist.rl = new_rl;
 	attr_ni->runlist.count = new_rl_count;
+	ntfs_bump_alloc_seq(attr_ni);
 	up_write(&attr_ni->runlist.lock);
 
 	write_lock_irqsave(&attr_ni->size_lock, flags);
@@ -176,6 +177,7 @@ restore_old_runlist:
 	down_write(&attr_ni->runlist.lock);
 	attr_ni->runlist.rl = old_rl;
 	attr_ni->runlist.count = old_rl_count;
+	ntfs_bump_alloc_seq(attr_ni);
 	write_lock_irqsave(&attr_ni->size_lock, flags);
 	attr_ni->allocated_size = old_alloc_size;
 	write_unlock_irqrestore(&attr_ni->size_lock, flags);
