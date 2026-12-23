@@ -4966,10 +4966,12 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 
 		/*
 		 * If we extend $DATA attribute on NTFS 3+ volume, we can add
-		 * sparse runs instead of real allocation of clusters.
+		 * sparse runs instead of real allocation of clusters.  A
+		 * compressed file always gets them, ntfs_write_cb() allocates
+		 * its clusters.
 		 */
 		if ((ni->type == AT_DATA && (vol->major_ver >= 3 || !NInoSparseDisabled(ni))) &&
-		    (holes != HOLES_NO)) {
+		    (holes != HOLES_NO || NInoCompressed(ni))) {
 			if (NInoCompressed(ni)) {
 				int last = 0, i = 0;
 				s64 alloc_size;
