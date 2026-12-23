@@ -1005,8 +1005,12 @@ struct runlist_element *ntfs_mapping_pairs_decompress(const struct ntfs_volume *
 				goto err_out;
 			}
 
-			/* Enter the current lcn into the runlist element. */
-			rl[rlpos].lcn = lcn;
+			/*
+			 * Enter the current lcn into the runlist element.
+			 * On disk, -1 is a hole.  In memory it would be a
+			 * delalloc run with reserved clusters.
+			 */
+			rl[rlpos].lcn = lcn == -1 ? LCN_HOLE : lcn;
 		}
 		/* Get to the next runlist element, skipping zero-sized holes */
 		if (rl[rlpos].length)
@@ -1180,6 +1184,12 @@ struct runlist_element *ntfs_rl_find_vcn_nolock(struct runlist_element *rl, cons
 	return NULL;
 }
 
+/* On disk, NTFS 1.2- has LCN -1 for a hole.  In memory, -1 is a delalloc run. */
+static inline s64 ntfs_rl_disk_lcn(const struct runlist_element *rl)
+{
+	return max_t(s64, rl->lcn, -1);
+}
+
 /*
  * ntfs_get_nr_significant_bytes - get number of bytes needed to store a number
  * @n:		number for which to get the number of bytes for
@@ -1293,7 +1303,7 @@ int ntfs_get_size_for_mapping_pairs(const struct ntfs_volume *vol,
 		 * an lcn of -1 and not a delta_lcn of -1 (unless both are -1).
 		 */
 		if (likely(rl->lcn >= 0 || vol->major_ver < 3)) {
-			prev_lcn = rl->lcn;
+			prev_lcn = ntfs_rl_disk_lcn(rl);
 			if (likely(rl->lcn >= 0))
 				prev_lcn += delta;
 			/* Change in lcn. */
@@ -1330,9 +1340,9 @@ int ntfs_get_size_for_mapping_pairs(const struct ntfs_volume *vol,
 		 */
 		if (likely(rl->lcn >= 0 || vol->major_ver < 3)) {
 			/* Change in lcn. */
-			rls += ntfs_get_nr_significant_bytes(rl->lcn -
-					prev_lcn);
-			prev_lcn = rl->lcn;
+			rls += ntfs_get_nr_significant_bytes(
+					ntfs_rl_disk_lcn(rl) - prev_lcn);
+			prev_lcn = ntfs_rl_disk_lcn(rl);
 		}
 
 		if (rls > max_mp_size)
@@ -1506,7 +1516,7 @@ int ntfs_mapping_pairs_build(const struct ntfs_volume *vol, s8 *dst,
 		 * change.
 		 */
 		if (likely(rl->lcn >= 0 || vol->major_ver < 3)) {
-			prev_lcn = rl->lcn;
+			prev_lcn = ntfs_rl_disk_lcn(rl);
 			if (likely(rl->lcn >= 0))
 				prev_lcn += delta;
 			/* Write change in lcn. */
@@ -1519,6 +1529,8 @@ int ntfs_mapping_pairs_build(const struct ntfs_volume *vol, s8 *dst,
 		dst_next = dst + len_len + lcn_len + 1;
 		if (unlikely(dst_next > dst_max))
 			goto size_err;
+		if (rl->lcn == LCN_DELALLOC)
+			de_cnt += length - delta;
 		/* Update header byte. */
 		*dst = lcn_len << 4 | len_len;
 		/* Position at next mapping pairs array element. */
@@ -1557,28 +1569,29 @@ int ntfs_mapping_pairs_build(const struct ntfs_volume *vol, s8 *dst,
 		if (likely(rl->lcn >= 0 || vol->major_ver < 3)) {
 			/* Write change in lcn. */
 			lcn_len = ntfs_write_significant_bytes(dst + 1 +
-					len_len, dst_max, rl->lcn - prev_lcn);
+					len_len, dst_max,
+					ntfs_rl_disk_lcn(rl) - prev_lcn);
 			if (unlikely(lcn_len < 0))
 				goto size_err;
-			prev_lcn = rl->lcn;
-		} else {
-			if (rl->lcn == LCN_DELALLOC)
-				de_cnt += rl->length;
+			prev_lcn = ntfs_rl_disk_lcn(rl);
+		} else
 			lcn_len = 0;
-		}
 		dst_next = dst + len_len + lcn_len + 1;
 		if (unlikely(dst_next > dst_max))
 			goto size_err;
+		if (rl->lcn == LCN_DELALLOC)
+			de_cnt += length;
 		/* Update header byte. */
 		*dst = lcn_len << 4 | len_len;
 		/* Position at next mapping pairs array element. */
 		dst = dst_next;
 	}
 	/* Success. */
-	if (de_cluster_count)
-		*de_cluster_count = de_cnt;
 	err = 0;
 size_err:
+	/* On -ENOSPC, count the runs that were stored. */
+	if (de_cluster_count)
+		*de_cluster_count = de_cnt;
 	/* Set stop vcn. */
 	if (stop_vcn)
 		*stop_vcn = rl->vcn;
@@ -1776,10 +1789,11 @@ s64 ntfs_rl_get_compressed_size(struct ntfs_volume *vol, struct runlist_element 
 static inline bool ntfs_rle_lcn_contiguous(struct runlist_element *left_rle,
 					   struct runlist_element *right_rle)
 {
-	if (left_rle->lcn > LCN_HOLE &&
+	if (left_rle->lcn >= 0 &&
 	    left_rle->lcn + left_rle->length == right_rle->lcn)
 		return true;
-	else if (left_rle->lcn == LCN_HOLE && right_rle->lcn == LCN_HOLE)
+	else if ((left_rle->lcn == LCN_HOLE || left_rle->lcn == LCN_DELALLOC) &&
+		 left_rle->lcn == right_rle->lcn)
 		return true;
 	else
 		return false;
@@ -1875,9 +1889,10 @@ struct runlist_element *ntfs_rl_punch_hole_keep_dst(struct runlist_element *dst_
 	int new_1st_cnt, dst_3rd_cnt, new_cnt, punch_cnt, merge_cnt;
 	bool begin_split, end_split, one_split_3;
 
-	if (dst_cnt < 2 ||
-	    !(dst_rl[dst_cnt - 1].lcn == LCN_ENOENT &&
-	      dst_rl[dst_cnt - 1].length == 0))
+	/* The rest of the attribute, if any, need not be mapped. */
+	if (dst_cnt < 2 || dst_rl[dst_cnt - 1].length ||
+	    (dst_rl[dst_cnt - 1].lcn != LCN_ENOENT &&
+	     dst_rl[dst_cnt - 1].lcn != LCN_RL_NOT_MAPPED))
 		return ERR_PTR(-EINVAL);
 
 	end_vcn = min(start_vcn + len - 1,
@@ -1945,7 +1960,7 @@ struct runlist_element *ntfs_rl_punch_hole_keep_dst(struct runlist_element *dst_
 
 		(*punch_rl)[0].vcn = start_vcn;
 		(*punch_rl)[0].length -= first_cnt;
-		if ((*punch_rl)[0].lcn > LCN_HOLE)
+		if ((*punch_rl)[0].lcn >= 0)
 			(*punch_rl)[0].lcn += first_cnt;
 	}
 
@@ -1965,7 +1980,7 @@ struct runlist_element *ntfs_rl_punch_hole_keep_dst(struct runlist_element *dst_
 
 		new_rl[new_1st_cnt + 1].vcn = end_vcn + 1;
 		new_rl[new_1st_cnt + 1].length -= first_cnt;
-		if (new_rl[new_1st_cnt + 1].lcn > LCN_HOLE)
+		if (new_rl[new_1st_cnt + 1].lcn >= 0)
 			new_rl[new_1st_cnt + 1].lcn += first_cnt;
 
 		if (one_split_3)
@@ -2092,7 +2107,7 @@ struct runlist_element *ntfs_rl_collapse_range(struct runlist_element *dst_rl, i
 
 		(*punch_rl)[0].vcn = start_vcn;
 		(*punch_rl)[0].length -= first_cnt;
-		if ((*punch_rl)[0].lcn > LCN_HOLE)
+		if ((*punch_rl)[0].lcn >= 0)
 			(*punch_rl)[0].lcn += first_cnt;
 	}
 
@@ -2106,7 +2121,7 @@ struct runlist_element *ntfs_rl_collapse_range(struct runlist_element *dst_rl, i
 
 		new_rl[new_1st_cnt].vcn = end_vcn + 1;
 		new_rl[new_1st_cnt].length -= first_cnt;
-		if (new_rl[new_1st_cnt].lcn > LCN_HOLE)
+		if (new_rl[new_1st_cnt].lcn >= 0)
 			new_rl[new_1st_cnt].lcn += first_cnt;
 
 		if (one_split_3)
