@@ -561,6 +561,7 @@ void __ntfs_init_inode(struct super_block *sb, struct ntfs_inode *ni)
 	ni->alloc_seq = 0;
 	ni->uncopied_start = 0;
 	ni->uncopied_end = 0;
+	ni->stale_start = LLONG_MAX;
 	ni->copy_cookie = 0;
 	ni->partial_start = 0;
 	ni->partial_end = 0;
@@ -2632,7 +2633,8 @@ int __ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
-	loff_t old_init_size, clear_size, zero_end;
+	loff_t old_init_size, clear_size, zero_end, start, tail;
+	u32 bs = i_blocksize(vi);
 	unsigned long flags;
 	int err = 0;
 
@@ -2668,18 +2670,49 @@ int __ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 		 * rest of it here, up to the end of the write.  For direct I/O,
 		 * the zeroes would be written right before the data.
 		 */
-		if (offset < new_size)
-			ntfs_set_uncopied(ni, max(offset, old_init_size),
-					  new_size);
+		start = max(offset, old_init_size);
+		if (offset < new_size) {
+			write_lock_irqsave(&ni->size_lock, flags);
+			/* A direct write that goes on through the page cache? */
+			ni->stale_start = min(ni->stale_start, start);
+			ni->uncopied_start = max(offset, ni->stale_start);
+			ni->uncopied_end = new_size;
+			write_unlock_irqrestore(&ni->size_lock, flags);
+		}
 		zero_end = min(new_size, round_up(old_init_size,
 						  ni->vol->cluster_size));
 		if (zero_end <= max(offset, old_init_size) || direct ||
 		    !ntfs_offset_is_allocated(ni, old_init_size))
 			zero_end = offset;
+		/*
+		 * Reads get zeroes for the whole blocks that the write has not
+		 * reached.  Zero the parts of its first and last block that can
+		 * hold old data.  The code above has done that for a buffered
+		 * write that stays within the first.
+		 */
+		tail = new_size;
+		if (offset < new_size && round_up(start, bs) < new_size) {
+			if (start & (bs - 1) &&
+			    ntfs_offset_is_allocated(ni, start))
+				zero_end = max(zero_end, round_up(start, bs));
+			tail = round_down(new_size, bs);
+			if (tail < zero_end || (tail < new_size &&
+			    !ntfs_offset_is_allocated(ni, tail)))
+				tail = new_size;
+		} else if (direct && offset < new_size) {
+			zero_end = new_size;
+		}
 		if (old_init_size < zero_end) {
 			err = iomap_zero_range(vi, old_init_size,
 					       zero_end - old_init_size,
 					       NULL, ntfs_seek_iomap_next,
+					       &ntfs_iomap_folio_ops, NULL);
+			if (err)
+				goto out;
+		}
+		if (tail < new_size) {
+			err = iomap_zero_range(vi, tail, new_size - tail, NULL,
+					       ntfs_seek_iomap_next,
 					       &ntfs_iomap_folio_ops, NULL);
 			if (err)
 				goto out;
