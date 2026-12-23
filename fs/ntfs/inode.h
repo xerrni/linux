@@ -96,6 +96,17 @@ enum ntfs_inode_mutex_lock_class {
  * @i_dealloc_clusters: delayed allocated clusters.
  * @cb_zeroed_from: while this is the initialized size, the rest of its
  *   compression block is zero on disk.
+ * @alloc_seq: bumped under the runlist lock whenever clusters are allocated
+ *   for a hole or delalloc run; a buffered write's ->iomap_valid() uses it.
+ * @uncopied_start: start of the range that the buffered or direct write in
+ *   progress has not written yet, see ntfs_writeback_limit().  Guarded by
+ *   @size_lock.
+ * @uncopied_end: end of that range; none when not above @uncopied_start.
+ * @copy_cookie: state of @alloc_seq when the copy of a buffered write last
+ *   found the rest of its mapping good, or 0.  Guarded by the inode lock.
+ * @partial_start: a delalloc cluster from this offset on may be dirty in part,
+ *   see ntfs_set_partial().  Guarded by @size_lock.
+ * @partial_end: end of that range, or 0 if there is none.
  * @target: symlink buffer.
  * @linuxflags: Linux-specific file attributes loaded from the $LINUXFLAGS EA.
  */
@@ -146,6 +157,12 @@ struct ntfs_inode {
 		struct ntfs_inode *base_ntfs_ino;
 	} ext;
 	unsigned int i_dealloc_clusters;
+	unsigned int alloc_seq;
+	loff_t uncopied_start;
+	loff_t uncopied_end;
+	u64 copy_cookie;
+	loff_t partial_start;
+	loff_t partial_end;
 	__le32 reparse_tag;
 	__le32 reparse_flags;
 	loff_t cb_zeroed_from;
@@ -384,9 +401,9 @@ static inline void ntfs_commit_inode(struct inode *vi)
 
 int ntfs_inode_sync_filename(struct ntfs_inode *ni);
 int __ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
-				   const loff_t new_size);
+				   const loff_t new_size, const bool direct);
 int ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
-		const loff_t new_size);
+		const loff_t new_size, const bool direct);
 void ntfs_set_vfs_operations(struct inode *inode, mode_t mode, dev_t dev);
 struct folio *ntfs_get_locked_folio(struct address_space *mapping,
 		pgoff_t index, pgoff_t end_index, struct file_ra_state *ra);
