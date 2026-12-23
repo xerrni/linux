@@ -27,7 +27,54 @@ void ntfs_set_uncopied(struct ntfs_inode *ni, loff_t start, loff_t end)
 	write_lock_irqsave(&ni->size_lock, flags);
 	ni->uncopied_start = start;
 	ni->uncopied_end = end;
+	if (!end)
+		ni->stale_start = LLONG_MAX;
 	write_unlock_irqrestore(&ni->size_lock, flags);
+}
+
+/* The write in progress has written [@pos, @end). */
+void ntfs_advance_uncopied(struct ntfs_inode *ni, loff_t pos, loff_t end)
+{
+	unsigned long flags;
+
+	write_lock_irqsave(&ni->size_lock, flags);
+	if (ni->uncopied_start < ni->uncopied_end &&
+	    pos <= ni->uncopied_start && ni->uncopied_start < end)
+		ni->uncopied_start = end;
+	write_unlock_irqrestore(&ni->size_lock, flags);
+}
+
+/*
+ * A write raises initialized_size before it writes.  Map the clusters that it
+ * has not written yet as unwritten, so that nobody reads what they held before.
+ * The folio lock keeps a read and the copy of a buffered write apart, and
+ * a direct write drops what reads cached when it is done, except for folios
+ * that a store through a mapping has made dirty.  These are only
+ * blocks that the write replaces completely: __ntfs_extend_initialized_size()
+ * zeroes a partial one at either end.
+ */
+static void ntfs_hide_uncopied(struct ntfs_inode *ni, struct iomap *iomap)
+{
+	u32 bs = i_blocksize(VFS_I(ni));
+	loff_t start, end;
+	unsigned long flags;
+
+	read_lock_irqsave(&ni->size_lock, flags);
+	start = max(ni->uncopied_start, ni->stale_start);
+	end = round_down(ni->uncopied_end, bs);
+	read_unlock_irqrestore(&ni->size_lock, flags);
+
+	if (start >= end || iomap->offset >= end)
+		return;
+	start = round_up(start, bs);
+	if (iomap->offset + iomap->length <= start)
+		return;
+	if (iomap->offset < start) {
+		iomap->length = start - iomap->offset;
+		return;
+	}
+	iomap->type = IOMAP_UNWRITTEN;
+	iomap->length = min_t(u64, iomap->length, end - iomap->offset);
 }
 
 /*
@@ -99,7 +146,6 @@ static void ntfs_iomap_put_folio_non_resident(struct inode *inode, loff_t pos,
 	struct ntfs_inode *ni = NTFS_I(inode);
 	unsigned long sector_size = 1UL << inode->i_blkbits;
 	loff_t start_down, end_up, init;
-	unsigned long flags;
 
 	start_down = round_down(pos, sector_size);
 	end_up = (pos + len - 1) | (sector_size - 1);
@@ -146,13 +192,8 @@ static void ntfs_iomap_put_folio_non_resident(struct inode *inode, loff_t pos,
 	 * the copy reaches the cluster it zeroes.  Only the write that got here
 	 * sets the range, so it can look without the lock whether there is one.
 	 */
-	if (copy && len && ni->uncopied_start < ni->uncopied_end) {
-		write_lock_irqsave(&ni->size_lock, flags);
-		if (ni->uncopied_start < ni->uncopied_end &&
-		    pos <= ni->uncopied_start && ni->uncopied_start < pos + len)
-			ni->uncopied_start = pos + len;
-		write_unlock_irqrestore(&ni->size_lock, flags);
-	}
+	if (copy && len && ni->uncopied_start < ni->uncopied_end)
+		ntfs_advance_uncopied(ni, pos, pos + len);
 	folio_unlock(folio);
 	folio_put(folio);
 }
@@ -256,6 +297,14 @@ static bool ntfs_iomap_valid(struct inode *inode, const struct iomap *iomap)
 
 static bool ntfs_iomap_copy_valid(struct inode *inode, const struct iomap *iomap)
 {
+	/*
+	 * After a copy that stopped inside a block, map the rest of the block
+	 * again: iomap must not zero what the copy has written there, should
+	 * the folio have been written back and dropped meanwhile.
+	 */
+	if (iomap->type == IOMAP_UNWRITTEN)
+		return IS_ALIGNED(NTFS_I(inode)->uncopied_start,
+				  i_blocksize(inode));
 	return __ntfs_iomap_valid(inode, iomap, true);
 }
 
@@ -463,6 +512,8 @@ static int ntfs_read_iomap_begin_non_resident(struct inode *inode, loff_t offset
 		iomap->length = round_up(ni->initialized_size, 1 << inode->i_blkbits) -
 			iomap->offset;
 	}
+	if (need_unwritten && iomap->type == IOMAP_MAPPED)
+		ntfs_hide_uncopied(ni, iomap);
 	iomap->flags |= IOMAP_F_MERGED;
 
 	return 0;
@@ -777,6 +828,8 @@ remap_rl:
 			iomap->length = rl_length - vcn_ofs;
 		else
 			iomap->length = length;
+		/* A copy that stops inside a block must not read its rest. */
+		ntfs_hide_uncopied(ni, iomap);
 	}
 
 	return 0;
