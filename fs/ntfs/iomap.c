@@ -543,7 +543,7 @@ static int ntfs_zero_range(struct inode *inode, loff_t offset, loff_t length)
  * [@start, @end), which is inside one folio, dirty as they are: they hold that
  * data, or zeroes.  Zero the others.  The caller holds the invalidate lock.
  */
-static int ntfs_dirty_or_zero_blocks(struct inode *inode, loff_t start,
+static int __maybe_unused ntfs_dirty_or_zero_blocks(struct inode *inode, loff_t start,
 				     loff_t end)
 {
 	struct folio *folio;
@@ -605,7 +605,7 @@ static int ntfs_zero_new_cluster(struct inode *inode, s64 vcn)
 	if (end <= start)
 		return 0;
 	if (cs <= PAGE_SIZE)
-		return ntfs_dirty_or_zero_blocks(inode, start, end);
+		return ntfs_zero_range(inode, start, end - start);
 	init = clamp_t(loff_t, round_up(ni->initialized_size, PAGE_SIZE),
 		       start, end);
 	if (init > start) {
