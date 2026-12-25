@@ -536,12 +536,14 @@ int ntfs_setattr_size(struct inode *vi, struct iattr *attr)
 	}
 
 	if (stream) {
-		mutex_lock(&base_ni->mrec_lock);
-		err = ntfs_stream_inode_validate(vi);
-		if (!err)
-			err = __ntfs_attr_truncate_vfs(ni, attr->ia_size,
-					old_size);
-		mutex_unlock(&base_ni->mrec_lock);
+		do {
+			mutex_lock(&base_ni->mrec_lock);
+			err = ntfs_stream_inode_validate(vi);
+			if (!err)
+				err = __ntfs_attr_truncate_vfs(ni,
+						attr->ia_size, old_size);
+			mutex_unlock(&base_ni->mrec_lock);
+		} while (ntfs_wait_busy_folio(ni, err));
 	} else {
 		err = ntfs_truncate_vfs(vi, attr->ia_size, old_size);
 	}
@@ -877,9 +879,11 @@ static int ntfs_expand_for_write(struct ntfs_inode *ni, loff_t end)
 		prealloc_size = ni->allocated_size + vol->preallocated_size;
 	}
 
-	mutex_lock(&mrec_ni->mrec_lock);
-	err = ntfs_attr_expand(ni, end, prealloc_size);
-	mutex_unlock(&mrec_ni->mrec_lock);
+	do {
+		mutex_lock(&mrec_ni->mrec_lock);
+		err = ntfs_attr_expand(ni, end, prealloc_size);
+		mutex_unlock(&mrec_ni->mrec_lock);
+	} while (ntfs_wait_busy_folio(ni, err));
 
 	return err;
 }
@@ -1515,8 +1519,10 @@ static int ntfs_allocate_range(struct ntfs_inode *ni, int mode, loff_t offset,
 
 	if (!(mode & FALLOC_FL_KEEP_SIZE) && new_size > old_size)
 		ntfs_pagecache_zero_eof(vi, new_size);
-	err = ntfs_attr_fallocate(ni, offset, len,
-			mode & FALLOC_FL_KEEP_SIZE ? true : false);
+	do {
+		err = ntfs_attr_fallocate(ni, offset, len,
+				mode & FALLOC_FL_KEEP_SIZE ? true : false);
+	} while (ntfs_wait_busy_folio(ni, err));
 
 	if (!(mode & FALLOC_FL_KEEP_SIZE) && new_size != old_size)
 		i_size_write(vi, ni->data_size);
