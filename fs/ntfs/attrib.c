@@ -6276,7 +6276,7 @@ int ntfs_non_resident_attr_collapse_range(struct ntfs_inode *ni, s64 start_vcn, 
 	ni->runlist.rl = rl;
 	ni->runlist.count = new_rl_cnt;
 	ntfs_bump_alloc_seq(ni);
-	/* A failed writeback leaves delalloc runs behind. */
+	/* A failed writeback can leave delalloc runs behind. */
 	ntfs_release_delalloc_runs(ni, punch_rl, 0);
 	/* Those after the range move down, as low as its start. */
 	write_lock_irqsave(&ni->size_lock, flags);
@@ -6425,7 +6425,7 @@ int ntfs_attr_replace_clusters(struct ntfs_inode *ni, s64 vcn, s64 len,
 	if (err)
 		goto restore;
 	/*
-	 * A failed writeback leaves delalloc runs behind. The mapping pairs
+	 * A failed writeback can leave delalloc runs behind. The mapping pairs
 	 * update has counted i_dealloc_clusters without them already.
 	 */
 	ntfs_release_dirty_clusters(vol, ntfs_nr_delalloc_clusters(punch_rl, 0));
@@ -6486,6 +6486,24 @@ int ntfs_non_resident_attr_punch_hole(struct ntfs_inode *ni, s64 start_vcn, s64 
 	return 0;
 }
 
+/*
+ * Write back clusters [@vcn, @end_vcn) to have them allocated.  Return an error
+ * of that only, and leave the ones of earlier writeback to fsync().  This misses
+ * an -ENOMEM, which do_writepages() tries again: what is a hole then is left to
+ * the caller.
+ */
+static int ntfs_flush_clusters(struct ntfs_inode *ni, s64 vcn, s64 end_vcn)
+{
+	struct address_space *mapping = VFS_I(ni)->i_mapping;
+	loff_t start = ntfs_cluster_to_bytes(ni->vol, vcn);
+	loff_t end = ntfs_cluster_to_bytes(ni->vol, end_vcn) - 1;
+	int err;
+
+	err = filemap_fdatawrite_range(mapping, start, end);
+	filemap_fdatawait_range_keep_errors(mapping, start, end);
+	return err;
+}
+
 int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bool keep_size)
 {
 	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
@@ -6493,7 +6511,7 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 	struct mft_record *mrec;
 	struct ntfs_attr_search_ctx *ctx;
 	s64 old_data_size;
-	s64 vcn_start, vcn_end, vcn_uninit, vcn, try_alloc_cnt;
+	s64 vcn_start, vcn_end, vcn_uninit, vcn_flushed, vcn, try_alloc_cnt;
 	s64 lcn, alloc_cnt;
 	s64 rl_lcn, rl_length, rl_vcn;
 	int err = 0;
@@ -6575,10 +6593,11 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 	/*
 	 * Allocate clusters for the holes within initialized_size and zero
 	 * them.  They are zeroed before the runlist shows them, with the
-	 * runlist locked, so a large hole is filled in steps.  Delalloc runs
-	 * keep their reservation.
+	 * runlist locked, so a large hole is filled in steps.  A delalloc run
+	 * loses its reservation if writeback fails, so write its data back now.
 	 */
 	vcn = vcn_start;
+	vcn_flushed = vcn_start;
 	while (vcn < vcn_uninit) {
 		down_read(&ni->runlist.lock);
 		rl = ntfs_attr_find_vcn_nolock(ni, vcn, NULL);
@@ -6598,8 +6617,12 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 			try_alloc_cnt = min(rl_length - (vcn - rl_vcn),
 					    vcn_uninit - vcn);
 
-			if (rl_lcn == LCN_DELALLOC) {
-				vcn += try_alloc_cnt;
+			if (rl_lcn == LCN_DELALLOC && vcn >= vcn_flushed) {
+				vcn_flushed = vcn + try_alloc_cnt;
+				err = ntfs_flush_clusters(ni, vcn, vcn_flushed);
+				if (err)
+					goto out;
+				/* What is still delalloc now has no dirty data. */
 				continue;
 			}
 
