@@ -2710,9 +2710,11 @@ int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size)
 	struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
 	int err;
 
-	mutex_lock(&mrec_ni->mrec_lock);
-	err = __ntfs_attr_truncate_vfs(ni, new_size, i_size);
-	mutex_unlock(&mrec_ni->mrec_lock);
+	do {
+		mutex_lock(&mrec_ni->mrec_lock);
+		err = __ntfs_attr_truncate_vfs(ni, new_size, i_size);
+		mutex_unlock(&mrec_ni->mrec_lock);
+	} while (ntfs_wait_busy_folio(ni, err));
 	if (err < 0)
 		return err;
 

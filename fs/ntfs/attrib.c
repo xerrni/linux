@@ -2021,6 +2021,35 @@ int ntfs_attr_make_non_resident(struct ntfs_inode *ni, const u32 data_size)
 	return __ntfs_attr_make_non_resident(ni, data_size, false);
 }
 
+/* Get folio 0 locked, or with @nowait -EAGAIN if somebody has it locked. */
+static struct folio *ntfs_get_folio0(struct address_space *mapping, bool nowait)
+{
+	struct folio *folio;
+
+	if (!nowait) {
+		folio = __filemap_get_folio(mapping, 0, FGP_CREAT | FGP_LOCK,
+					    mapping_gfp_mask(mapping));
+		return IS_ERR(folio) ? ERR_PTR(-ENOMEM) : folio;
+	}
+
+	/* FGP_NOWAIT has the same error for a locked folio and for no memory. */
+	while (1) {
+		folio = __filemap_get_folio(mapping, 0,
+				FGP_CREAT | FGP_FOR_MMAP | FGP_NOFS,
+				mapping_gfp_mask(mapping));
+		if (IS_ERR(folio))
+			return ERR_PTR(-ENOMEM);
+		if (!folio_trylock(folio)) {
+			folio_put(folio);
+			return ERR_PTR(-EAGAIN);
+		}
+		if (folio->mapping == mapping)
+			return folio;
+		folio_unlock(folio);
+		folio_put(folio);
+	}
+}
+
 /*
  * With @nowait the folio lock is only tried: a caller that holds mrec_lock
  * must not wait for a folio lock, the read path takes them the other way
@@ -2111,24 +2140,9 @@ static int __ntfs_attr_make_non_resident(struct ntfs_inode *ni, const u32 data_s
 		 * Will need folio later and since folio lock nests
 		 * outside all ntfs locks, we need to get the folio now.
 		 */
-		folio = __filemap_get_folio(vi->i_mapping, 0,
-					    FGP_CREAT | FGP_LOCK |
-					    (nowait ? FGP_NOWAIT : 0),
-					    mapping_gfp_mask(vi->i_mapping));
+		folio = ntfs_get_folio0(vi->i_mapping, nowait);
 		if (IS_ERR(folio)) {
-			err = -ENOMEM;
-			if (nowait) {
-				/*
-				 * FGP_NOWAIT also fails when it can not
-				 * allocate the folio. Only a folio that is
-				 * there and locked means a busy folio.
-				 */
-				folio = filemap_get_folio(vi->i_mapping, 0);
-				if (!IS_ERR(folio)) {
-					folio_put(folio);
-					err = -EAGAIN;
-				}
-			}
+			err = PTR_ERR(folio);
 			goto err_out;
 		}
 
@@ -5110,11 +5124,12 @@ attr_resize_again:
 	err = __ntfs_attr_make_non_resident(attr_ni,
 			le32_to_cpu(ctx->attr->data.resident.value_length), true);
 	/*
-	 * A reader holding folio 0 waits for mrec_lock, which we hold. Do not
-	 * wait for it and do not look for room elsewhere either: the reader
-	 * keeps the folio until we drop the lock, so the attribute can neither
+	 * Whoever has folio 0 locked can wait for mrec_lock, which we hold. Do
+	 * not wait for the folio, and do not look for room elsewhere either: it
+	 * may stay locked until we drop the lock, so the attribute can neither
 	 * be converted nor written without waiting for it, and the loop below
-	 * would only convert other attributes for nothing.
+	 * would only convert other attributes for nothing. The caller can wait
+	 * with ntfs_wait_busy_folio() and try again.
 	 */
 	if (err == -EAGAIN) {
 		/*
@@ -5337,6 +5352,27 @@ resize_done:
 put_err_out:
 	ntfs_attr_put_search_ctx(ctx);
 	return err;
+}
+
+/*
+ * A resize of @ni returned @err.  Return true if it has to be tried again: a
+ * resident attribute could not be made non-resident because folio 0 was locked,
+ * by writeback for example, and nothing has changed.  Wait for the folio here,
+ * where the caller must not hold mrec_lock.
+ */
+bool ntfs_wait_busy_folio(struct ntfs_inode *ni, int err)
+{
+	struct folio *folio;
+
+	if (err != -EBUSY || fatal_signal_pending(current))
+		return false;
+
+	folio = filemap_lock_folio(VFS_I(ni)->i_mapping, 0);
+	if (!IS_ERR(folio)) {
+		folio_unlock(folio);
+		folio_put(folio);
+	}
+	return true;
 }
 
 int __ntfs_attr_truncate_vfs(struct ntfs_inode *ni, const s64 newsize,
