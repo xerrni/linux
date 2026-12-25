@@ -1389,6 +1389,8 @@ static ssize_t ntfs_writeback_range(struct iomap_writepage_ctx *wpc,
 		}
 	}
 
+	WARN_ONCE(wpc->iomap.type == IOMAP_HOLE, "dirty data over a hole at %llu of inode 0x%llx\n",
+		  offset, NTFS_I(wpc->inode)->mft_no);
 	return iomap_add_to_ioend(wpc, folio, offset, end_pos, len);
 }
 
