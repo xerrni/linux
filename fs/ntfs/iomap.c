@@ -845,8 +845,9 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 					    NTFS_IOMAP_FLAGS_DIO) && !dio_append,
 			zero_new);
 	/*
-	 * iomap leaves the folio clean, while the cluster stays delalloc: a
-	 * later write to one block of it does not bring the others back.
+	 * iomap leaves the folio clean, while a cluster larger than the folio
+	 * stays delalloc: a later write to one block of it does not bring the
+	 * others back.
 	 */
 	if (err && ntfs_iomap_flags & NTFS_IOMAP_FLAGS_WRITEBACK)
 		ntfs_set_partial(ni, offset, round_up(offset + 1,
@@ -1097,6 +1098,8 @@ static void ntfs_write_delalloc_punch(struct inode *inode, loff_t offset,
 	down_write(&ni->runlist.lock);
 	ntfs_attr_punch_delalloc(ni, ntfs_bytes_to_cluster(vol, start),
 				 ntfs_bytes_to_cluster(vol, end - start));
+	/* A buffered write must not copy into these clusters without mapping them. */
+	WRITE_ONCE(ni->alloc_seq, ni->alloc_seq + 1);
 	up_write(&ni->runlist.lock);
 	mutex_unlock(&mrec_ni->mrec_lock);
 }
@@ -1299,6 +1302,22 @@ static int ntfs_dio_iomap_begin(struct inode *inode, loff_t offset,
 DEFINE_IOMAP_ITER_NEXT_END(ntfs_dio_iomap_next, ntfs_dio_iomap_begin,
 		ntfs_write_iomap_end);
 
+/*
+ * Writeback could not allocate the cluster at @offset.  iomap marks all of
+ * @folio clean, so writeback does not come back for its delalloc clusters from
+ * there on: turn them into holes again.  A cluster that extends past @folio
+ * stays delalloc, as its other folios may be dirty.
+ */
+static void ntfs_discard_folio(struct iomap_writepage_ctx *wpc,
+			       struct folio *folio, loff_t offset)
+{
+	struct ntfs_volume *vol = NTFS_I(wpc->inode)->vol;
+	loff_t pos = max(folio_pos(folio), round_down(offset, vol->cluster_size));
+
+	ntfs_write_delalloc_punch(wpc->inode, pos, folio_next_pos(folio) - pos,
+				  &wpc->iomap);
+}
+
 static ssize_t ntfs_writeback_range(struct iomap_writepage_ctx *wpc,
 		struct folio *folio, u64 offset, unsigned int len, u64 end_pos)
 {
@@ -1310,8 +1329,10 @@ static ssize_t ntfs_writeback_range(struct iomap_writepage_ctx *wpc,
 				NTFS_I(wpc->inode)->allocated_size - offset,
 				IOMAP_WRITE, &wpc->iomap,
 				NTFS_IOMAP_FLAGS_WRITEBACK);
-		if (error)
+		if (error) {
+			ntfs_discard_folio(wpc, folio, offset);
 			return error;
+		}
 	}
 
 	return iomap_add_to_ioend(wpc, folio, offset, end_pos, len);
