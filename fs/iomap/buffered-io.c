@@ -4,6 +4,7 @@
  * Copyright (C) 2016-2023 Christoph Hellwig.
  */
 #include <linux/iomap.h>
+#include <linux/delay.h>
 #include <linux/buffer_head.h>
 #include <linux/writeback.h>
 #include <linux/swap.h>
@@ -2104,6 +2105,9 @@ int iomap_writeback_folio(struct iomap_writepage_ctx *wpc, struct folio *folio)
 		folio_end_writeback(folio);
 	}
 
+	/* TEST ONLY: widen the window after the end of writeback. */
+	if (error)
+		msleep(2);
 	mapping_set_error(inode->i_mapping, error);
 	return error;
 }
