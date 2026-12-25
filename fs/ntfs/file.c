@@ -1172,6 +1172,12 @@ static void ntfs_write_rollback(struct kiocb *iocb, ssize_t written,
 			if (!err && iocb->ki_flags & IOCB_DIRECT)
 				err = filemap_write_and_wait_range(
 					vi->i_mapping, zstart, zend - 1);
+			/*
+			 * Nor a buffered one the data whose writeback failed: its
+			 * clusters are holes again, which are not zeroed above.
+			 */
+			if (!err && iocb->ki_flags & IOCB_DIRECT)
+				truncate_pagecache_range(vi, zstart, zend - 1);
 		}
 		if (!err)
 			new_init_size = min(ni->initialized_size,

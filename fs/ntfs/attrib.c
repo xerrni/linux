@@ -6371,6 +6371,13 @@ int ntfs_non_resident_attr_punch_hole(struct ntfs_inode *ni, s64 start_vcn, s64 
 	return ret;
 }
 
+static int ntfs_flush_clusters(struct ntfs_inode *ni, s64 vcn, s64 end_vcn)
+{
+	return filemap_write_and_wait_range(VFS_I(ni)->i_mapping,
+			ntfs_cluster_to_bytes(ni->vol, vcn),
+			ntfs_cluster_to_bytes(ni->vol, end_vcn) - 1);
+}
+
 int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bool keep_size)
 {
 	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
@@ -6378,7 +6385,7 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 	struct mft_record *mrec;
 	struct ntfs_attr_search_ctx *ctx;
 	s64 old_data_size;
-	s64 vcn_start, vcn_end, vcn_uninit, vcn, try_alloc_cnt;
+	s64 vcn_start, vcn_end, vcn_uninit, vcn_flushed, vcn, try_alloc_cnt;
 	s64 lcn, alloc_cnt;
 	s64 rl_lcn, rl_length, rl_vcn;
 	int err = 0;
@@ -6460,10 +6467,11 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 	/*
 	 * Allocate clusters for the holes within initialized_size and zero
 	 * them.  They are zeroed before the runlist shows them, with the
-	 * runlist locked, so a large hole is filled in steps.  Delalloc runs
-	 * keep their reservation.
+	 * runlist locked, so a large hole is filled in steps.  A delalloc run
+	 * loses its reservation if writeback fails, so write its data back now.
 	 */
 	vcn = vcn_start;
+	vcn_flushed = vcn_start;
 	while (vcn < vcn_uninit) {
 		down_read(&ni->runlist.lock);
 		rl = ntfs_attr_find_vcn_nolock(ni, vcn, NULL);
@@ -6483,8 +6491,12 @@ int ntfs_attr_fallocate(struct ntfs_inode *ni, loff_t start, loff_t byte_len, bo
 			try_alloc_cnt = min(rl_length - (vcn - rl_vcn),
 					    vcn_uninit - vcn);
 
-			if (rl_lcn == LCN_DELALLOC) {
-				vcn += try_alloc_cnt;
+			if (rl_lcn == LCN_DELALLOC && vcn >= vcn_flushed) {
+				vcn_flushed = vcn + try_alloc_cnt;
+				err = ntfs_flush_clusters(ni, vcn, vcn_flushed);
+				if (err)
+					goto out;
+				/* What is still delalloc now has no dirty data. */
 				continue;
 			}
 
