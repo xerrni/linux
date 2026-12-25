@@ -237,9 +237,10 @@ static u64 ntfs_alloc_cookie(struct ntfs_inode *ni)
  * takes to allocate the clusters.  If one of them allocates them meanwhile
  * and the folio is written back and reclaimed, __iomap_write_begin() would
  * zero the parts of a block that the write does not cover instead of
- * reading what a write through a mapping put there.  Every allocation
- * bumps ni->alloc_seq; when it moved since the mapping was made, the
- * mapping is still good only if its clusters are all still delalloc.
+ * reading what a write through a mapping put there.  Every allocation, and
+ * a failed one that turns the run back into a hole, bumps ni->alloc_seq; when
+ * it moved since the mapping was made, the mapping is still good only if its
+ * clusters are all still delalloc.
  * A stale mapping ends like a short write (->iomap_end() releases what was
  * not copied) and the rest of the write is mapped again.
  */
@@ -588,14 +589,62 @@ static int ntfs_zero_range(struct inode *inode, loff_t offset, loff_t length)
 }
 
 /*
+ * Writeback that failed to allocate a cluster leaves a hole under a folio that
+ * still has the data, see ntfs_discard_folio().  Mark the uptodate blocks of
+ * [@start, @end), which is inside one folio, dirty as they are: they hold that
+ * data, or zeroes.  Zero the others, and if that fails tell writeback that the
+ * cluster may be dirty only in part.  The caller holds the invalidate lock.
+ */
+static int ntfs_dirty_or_zero_blocks(struct inode *inode, loff_t start,
+				     loff_t end)
+{
+	struct folio *folio;
+	loff_t next;
+	int err;
+
+	for (; start < end; start = next) {
+		size_t off;
+		bool uptodate;
+
+		folio = filemap_lock_folio(inode->i_mapping,
+					   start >> PAGE_SHIFT);
+		if (IS_ERR(folio))
+			return ntfs_zero_range(inode, start, end - start);
+
+		off = offset_in_folio(folio, start);
+		next = end;
+		uptodate = folio_test_uptodate(folio);
+		if (!uptodate) {
+			next = min_t(loff_t, end,
+				     round_up(start + 1, i_blocksize(inode)));
+			uptodate = iomap_is_partially_uptodate(folio, off,
+							       next - start);
+		}
+		if (uptodate)
+			iomap_dirty_folio_range(folio, off, next - start);
+		folio_unlock(folio);
+		folio_put(folio);
+		if (!uptodate) {
+			err = ntfs_zero_range(inode, start, next - start);
+			if (err) {
+				ntfs_set_partial(NTFS_I(inode), start, end);
+				return err;
+			}
+		}
+	}
+	return 0;
+}
+
+/*
  * Zero cluster @vcn of a new delalloc run with ntfs_zero_range(), up to the
  * end of the file.
  *
  * That can still fail part way (ENOMEM).  When it fails below
- * initialized_size, drop the folios it zeroed, so that the cluster is not
- * left zeroed in part.  They hold nothing but zeroes of the former hole.
- * If writeback has allocated the cluster since, it zeroed the cluster on disk
- * (ntfs_writeback_limit()), so nothing is lost either.
+ * initialized_size, drop the folios of a cluster larger than a page that it
+ * zeroed, so that the cluster is not left zeroed in part.  They hold nothing
+ * but zeroes of the former hole.  If writeback has allocated the cluster since,
+ * it zeroed the cluster on disk (ntfs_writeback_limit()), so nothing is lost
+ * either.
  * Past initialized_size nothing has to be dropped: whoever raises that size
  * zeroes up to it.
  */
@@ -610,15 +659,14 @@ static int ntfs_zero_new_cluster(struct inode *inode, s64 vcn)
 
 	if (end <= start)
 		return 0;
+	if (cs <= PAGE_SIZE)
+		return ntfs_dirty_or_zero_blocks(inode, start, end);
 	init = clamp_t(loff_t, round_up(ni->initialized_size, PAGE_SIZE),
 		       start, end);
 	if (init > start) {
 		err = ntfs_zero_range(inode, start, init - start);
 		if (err) {
-			/* one folio is zeroed whole or not at all */
-			if (cs > PAGE_SIZE)
-				truncate_pagecache_range(inode, start,
-							 start + cs - 1);
+			truncate_pagecache_range(inode, start, start + cs - 1);
 			return err;
 		}
 	}
@@ -876,9 +924,10 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 	 * before the data reaches them.  ntfs_dio_write_iter() writes the
 	 * rest of the request through the page cache instead.  It can still
 	 * allocate a delalloc run whose folios are gone (writeback failed to
-	 * allocate it), so zero what it allocates before the runlist shows it.
-	 * A direct append allocates its clusters: they are past the end of the
-	 * file for readers until ->end_io() raises the sizes.
+	 * allocate a cluster larger than a page), so zero what it allocates
+	 * before the runlist shows it.  A direct append allocates its clusters:
+	 * they are past the end of the file for readers until ->end_io() raises
+	 * the sizes.
 	 */
 	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_DIO) {
 		dio_append = round_down(offset, vol->cluster_size) >=
@@ -898,8 +947,9 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 					    NTFS_IOMAP_FLAGS_DIO) && !dio_append,
 			zero_new);
 	/*
-	 * iomap leaves the folio clean, while the cluster stays delalloc: a
-	 * later write to one block of it does not bring the others back.
+	 * iomap leaves the folio clean, while a cluster larger than the folio
+	 * stays delalloc: a later write to one block of it does not bring the
+	 * others back.
 	 */
 	if (err && ntfs_iomap_flags & NTFS_IOMAP_FLAGS_WRITEBACK)
 		ntfs_set_partial(ni, offset, round_up(offset + 1,
@@ -1153,6 +1203,8 @@ static void ntfs_write_delalloc_punch(struct inode *inode, loff_t offset,
 	down_write(&ni->runlist.lock);
 	ntfs_attr_punch_delalloc(ni, ntfs_bytes_to_cluster(vol, start),
 				 ntfs_bytes_to_cluster(vol, end - start));
+	/* A buffered write must not copy into these clusters without mapping them. */
+	ntfs_bump_alloc_seq(ni);
 	up_write(&ni->runlist.lock);
 	mutex_unlock(&mrec_ni->mrec_lock);
 }
@@ -1185,8 +1237,8 @@ static void __ntfs_write_delalloc_release(struct inode *inode, loff_t pos,
 				     ntfs_write_delalloc_punch);
 }
 
-/* True if the cluster at byte @pos is still a delalloc run. */
-static bool ntfs_pos_is_delalloc(struct inode *inode, loff_t pos)
+/* Return the LCN of the cluster at byte @pos. */
+static s64 ntfs_pos_to_lcn(struct inode *inode, loff_t pos)
 {
 	struct ntfs_inode *ni = NTFS_I(inode);
 	s64 vcn = ntfs_bytes_to_cluster(ni->vol, pos);
@@ -1197,7 +1249,7 @@ static bool ntfs_pos_is_delalloc(struct inode *inode, loff_t pos)
 	rl = __ntfs_attr_find_vcn_nolock(&ni->runlist, vcn);
 	lcn = IS_ERR(rl) ? LCN_EINVAL : ntfs_rl_vcn_to_lcn(rl, vcn);
 	up_read(&ni->runlist.lock);
-	return lcn == LCN_DELALLOC;
+	return lcn;
 }
 
 /*
@@ -1209,7 +1261,8 @@ static bool ntfs_pos_is_delalloc(struct inode *inode, loff_t pos)
  * zeroes.  Once a write fault or writeback has allocated the cluster, what
  * an mmap write put there since may be on the disk only, and zeroing would
  * overwrite it: then the blocks of the range in folios in the page cache are
- * marked dirty as they are.  Either way the other clean blocks of a folio
+ * marked dirty as they are.  If writeback failed to allocate the cluster, it is
+ * a hole again and there is nothing to write.  The other clean blocks of a folio
  * stay clean: they may be holes, or delalloc clusters the write did not
  * reach, which the caller punches out.  The caller holds the invalidate lock.
  */
@@ -1218,10 +1271,14 @@ static int ntfs_dirty_cluster_tail(struct inode *inode, loff_t start,
 {
 	struct folio *folio;
 	loff_t next;
+	s64 lcn;
 
 	lockdep_assert_held_write(&inode->i_mapping->invalidate_lock);
 	/* [start, end) is part of a single cluster */
-	if (ntfs_pos_is_delalloc(inode, start))
+	lcn = ntfs_pos_to_lcn(inode, start);
+	if (lcn == LCN_HOLE)
+		return 0;
+	if (lcn == LCN_DELALLOC)
 		return ntfs_zero_range_unkillable(inode, start, end - start);
 
 	for (; start < end; start = next) {
@@ -1285,7 +1342,7 @@ static void ntfs_write_delalloc_release(struct inode *inode, loff_t pos,
 	 */
 	if (vol->cluster_size > PAGE_SIZE &&
 	    !(stop & vol->cluster_size_mask) &&
-	    ntfs_pos_is_delalloc(inode, stop))
+	    ntfs_pos_to_lcn(inode, stop) == LCN_DELALLOC)
 		ntfs_set_partial(NTFS_I(inode), stop, stop + 1);
 	filemap_invalidate_unlock(inode->i_mapping);
 }
@@ -1356,6 +1413,22 @@ DEFINE_IOMAP_ITER_NEXT_END(ntfs_dio_iomap_next, ntfs_dio_iomap_begin,
 		ntfs_write_iomap_end);
 
 /*
+ * Writeback could not allocate the cluster at @offset.  iomap marks all of
+ * @folio clean, so writeback does not come back for its delalloc clusters from
+ * there on: turn them into holes again.  A cluster that extends past @folio
+ * stays delalloc, as its other folios may be dirty.
+ */
+static void ntfs_discard_folio(struct iomap_writepage_ctx *wpc,
+			       struct folio *folio, loff_t offset)
+{
+	struct ntfs_volume *vol = NTFS_I(wpc->inode)->vol;
+	loff_t pos = max(folio_pos(folio), round_down(offset, vol->cluster_size));
+
+	ntfs_write_delalloc_punch(wpc->inode, pos, folio_next_pos(folio) - pos,
+				  &wpc->iomap);
+}
+
+/*
  * wpc->iomap can cover many folios, and its clusters can be freed or shifted
  * (truncate, punch hole, collapse or insert range) before writeback gets to the
  * last of them.  A write can also turn a hole into a delalloc run, which does
@@ -1388,8 +1461,10 @@ static ssize_t ntfs_writeback_range(struct iomap_writepage_ctx *wpc,
 				NTFS_I(wpc->inode)->allocated_size - offset,
 				IOMAP_WRITE, &wpc->iomap,
 				NTFS_IOMAP_FLAGS_WRITEBACK);
-		if (error)
+		if (error) {
+			ntfs_discard_folio(wpc, folio, offset);
 			return error;
+		}
 	}
 
 	return iomap_add_to_ioend(wpc, folio, offset, end_pos, len);

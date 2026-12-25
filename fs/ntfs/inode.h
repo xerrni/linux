@@ -97,8 +97,9 @@ enum ntfs_inode_mutex_lock_class {
  * @cb_zeroed_from: while this is the initialized size, the rest of its
  *   compression block is zero on disk.
  * @alloc_seq: bumped under the runlist lock whenever clusters are allocated
- *   for a hole or delalloc run, or mapped clusters are freed or change place,
- *   see ntfs_iomap_valid() and ntfs_writeback_range().
+ *   for a hole or delalloc run, a delalloc run is punched out, or mapped clusters
+ *   are freed or change place, see ntfs_iomap_valid() and
+ *   ntfs_writeback_range().
  * @uncopied_start: start of the range that the buffered or direct write in
  *   progress has not written yet, see ntfs_writeback_limit().  Guarded by
  *   @size_lock.
