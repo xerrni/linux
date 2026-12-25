@@ -7,6 +7,7 @@
 
 #include <linux/sizes.h>
 #include <linux/writeback.h>
+#include <linux/delay.h>
 
 #include "attrib.h"
 #include "mft.h"
@@ -1368,6 +1369,8 @@ static void ntfs_discard_folio(struct iomap_writepage_ctx *wpc,
 	struct ntfs_volume *vol = NTFS_I(wpc->inode)->vol;
 	loff_t pos = max(folio_pos(folio), round_down(offset, vol->cluster_size));
 
+	/* TEST ONLY: let a write map these clusters and wait for the folio. */
+	msleep(3);
 	ntfs_write_delalloc_punch(wpc->inode, pos, folio_next_pos(folio) - pos,
 				  &wpc->iomap);
 }
