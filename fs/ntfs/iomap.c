@@ -1372,6 +1372,36 @@ static void ntfs_discard_folio(struct iomap_writepage_ctx *wpc,
 				  &wpc->iomap);
 }
 
+/* TEST ONLY: say what dirty blocks over a hole hold, and what is there now. */
+static void ntfs_test_hole(struct iomap_writepage_ctx *wpc, struct folio *folio,
+			   u64 offset, unsigned int len, u64 end_pos)
+{
+	struct ntfs_inode *ni = NTFS_I(wpc->inode);
+	struct runlist_element *rl;
+	u64 pos = offset, end = min(offset + len, end_pos);
+	bool data = false;
+	s64 vcn = ntfs_bytes_to_cluster(ni->vol, offset), lcn;
+
+	down_read(&ni->runlist.lock);
+	rl = __ntfs_attr_find_vcn_nolock(&ni->runlist, vcn);
+	lcn = IS_ERR(rl) ? LCN_EINVAL : ntfs_rl_vcn_to_lcn(rl, vcn);
+	up_read(&ni->runlist.lock);
+	while (pos < end && !data) {
+		size_t n = min_t(u64, end - pos, PAGE_SIZE - offset_in_page(pos));
+		char *p = kmap_local_folio(folio, offset_in_folio(folio, pos));
+
+		data = memchr_inv(p, 0, n);
+		kunmap_local(p);
+		pos += n;
+	}
+	pr_warn_ratelimited("HOLEWB inode 0x%llx pos %llu len %u end %llu init %lld lcn %lld map %llu+%llu %s\n",
+			    ni->mft_no, offset, len, end_pos, ni->initialized_size,
+			    lcn, wpc->iomap.offset, wpc->iomap.length,
+			    data ? "DATA" : "zeroes");
+	WARN_ONCE(data, "dirty data over a hole\n");
+	WARN_ONCE(lcn != LCN_HOLE, "stale hole mapping in writeback\n");
+}
+
 static ssize_t ntfs_writeback_range(struct iomap_writepage_ctx *wpc,
 		struct folio *folio, u64 offset, unsigned int len, u64 end_pos)
 {
@@ -1389,6 +1419,8 @@ static ssize_t ntfs_writeback_range(struct iomap_writepage_ctx *wpc,
 		}
 	}
 
+	if (wpc->iomap.type == IOMAP_HOLE)
+		ntfs_test_hole(wpc, folio, offset, len, end_pos);
 	return iomap_add_to_ioend(wpc, folio, offset, end_pos, len);
 }
 
