@@ -1541,8 +1541,12 @@ static long ntfs_ioctl_stream(struct file *filp, unsigned long arg,
 			if (pos + data_size > i_size_read(stream_vi))
 				ntfs_pagecache_zero_eof(stream_vi,
 							pos + data_size);
-			ret = ntfs_inode_attr_pwrite(stream_vi, pos, data_size,
-					req->buffer + req->name_len, false);
+			do {
+				ret = ntfs_inode_attr_pwrite(stream_vi, pos,
+						data_size,
+						req->buffer + req->name_len,
+						false);
+			} while (ntfs_wait_busy_folio(NTFS_I(stream_vi), ret));
 			if (ret < 0)
 				err = ret;
 			else

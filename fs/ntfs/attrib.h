@@ -99,6 +99,7 @@ int ntfs_attr_record_resize(struct mft_record *m, struct attr_record *a, u32 new
 int ntfs_resident_attr_value_resize(struct mft_record *m, struct attr_record *a,
 		const u32 new_size);
 int ntfs_attr_make_non_resident(struct ntfs_inode *ni, const u32 data_size);
+bool ntfs_wait_busy_folio(struct ntfs_inode *ni, int err);
 int ntfs_attr_set(struct ntfs_inode *ni, const s64 ofs, const s64 cnt,
 		const u8 val);
 int ntfs_attr_set_initialized_size(struct ntfs_inode *ni, loff_t new_size);
