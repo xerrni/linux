@@ -178,9 +178,11 @@ static int ntfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		}
 		break;
 	case Opt_mft_zone_multiplier:
-		if (vol->mft_zone_multiplier && vol->mft_zone_multiplier !=
+		if (fc->purpose == FS_CONTEXT_FOR_RECONFIGURE &&
+		    NTFS_SB(fc->root->d_sb)->mft_zone_multiplier !=
 				result.int_32) {
-			ntfs_error(vol->sb, "Cannot change mft_zone_multiplier on remount.");
+			ntfs_warning(fc->root->d_sb,
+				     "Cannot change mft_zone_multiplier on remount.");
 			return -EINVAL;
 		}
 		if (result.int_32 < 1 || result.int_32 > 4) {
@@ -995,7 +997,8 @@ static bool parse_ntfs_boot_sector(struct ntfs_volume *vol,
 	 * Windows currently only uses 32 bits to save the clusters so we do
 	 * the same as it is much faster on 32-bit CPUs.
 	 */
-	ll = le64_to_cpu(b->number_of_sectors) >> sectors_per_cluster_bits;
+	vol->nr_sectors = le64_to_cpu(b->number_of_sectors);
+	ll = vol->nr_sectors >> sectors_per_cluster_bits;
 	if (ll >= 1ULL << 32) {
 		ntfs_error(vol->sb, "Cannot handle 64-bit clusters.");
 		return false;
@@ -1627,8 +1630,8 @@ upcase_failed:
 	return false;
 }
 
-static int ntfs_validate_badclus(struct ntfs_volume *vol,
-		const struct runlist *runlist, s64 *bad_clusters)
+static int ntfs_validate_badclus(const struct runlist *runlist, s64 clusters,
+				 s64 *bad_clusters)
 {
 	const struct runlist_element *rl = runlist->rl;
 	s64 next_vcn = 0, bad = 0;
@@ -1640,15 +1643,15 @@ static int ntfs_validate_badclus(struct ntfs_volume *vol,
 	for (i = 0; i < runlist->count; i++) {
 		if (!rl[i].length) {
 			if (i != runlist->count - 1 ||
-			    rl[i].vcn != vol->nr_clusters ||
+			    rl[i].vcn != clusters ||
 			    rl[i].lcn != LCN_ENOENT ||
-			    next_vcn != vol->nr_clusters)
+			    next_vcn != clusters)
 				return -EIO;
 			*bad_clusters = bad;
 			return 0;
 		}
 		if (rl[i].vcn != next_vcn || rl[i].length < 0 ||
-		    rl[i].length > vol->nr_clusters - next_vcn)
+		    rl[i].length > clusters - next_vcn)
 			return -EIO;
 		if (rl[i].lcn != LCN_HOLE) {
 			/* Each bad cluster is mapped to its own volume offset. */
@@ -1678,6 +1681,8 @@ static int load_and_check_badclus(struct ntfs_volume *vol)
 	struct ntfs_inode *ni;
 	s64 free_bits = 0;
 	u64 size = ntfs_cluster_to_bytes(vol, vol->nr_clusters);
+	u64 volume_size = vol->nr_sectors << vol->sector_size_bits;
+	s64 clusters = vol->nr_clusters;
 	size_t i;
 	int err;
 
@@ -1695,17 +1700,30 @@ static int load_and_check_badclus(struct ntfs_volume *vol)
 		goto iput_base;
 	}
 	ni = NTFS_I(bad_ino);
-	if (!NInoNonResident(ni) || NInoCompressed(ni) || NInoEncrypted(ni) ||
-	    ni->data_size != size || ni->allocated_size != size) {
+	if (!NInoNonResident(ni) || NInoCompressed(ni) || NInoEncrypted(ni)) {
 		err = -EIO;
 		goto iput_bad;
+	}
+	if (ni->data_size != size || ni->allocated_size != size) {
+		/*
+		 * Windows sizes $Bad to the volume in bytes, so with a final
+		 * partial cluster $Bad covers one cluster more than the volume
+		 * holds, and its allocation is rounded up to that cluster.  The
+		 * extra cluster lies beyond the volume, so it is always a hole.
+		 */
+		if (volume_size == size || ni->data_size != volume_size ||
+		    ni->allocated_size != size + vol->cluster_size) {
+			err = -EIO;
+			goto iput_bad;
+		}
+		clusters++;
 	}
 
 	down_write(&ni->runlist.lock);
 	err = ntfs_attr_map_whole_runlist(ni);
 	if (err)
 		goto unlock;
-	err = ntfs_validate_badclus(vol, &ni->runlist, &vol->bad_clusters);
+	err = ntfs_validate_badclus(&ni->runlist, clusters, &vol->bad_clusters);
 	if (err)
 		goto unlock;
 	for (i = 0; i < ni->runlist.count - 1; i++) {
