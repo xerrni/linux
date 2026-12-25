@@ -1098,8 +1098,6 @@ static void ntfs_write_delalloc_punch(struct inode *inode, loff_t offset,
 	down_write(&ni->runlist.lock);
 	ntfs_attr_punch_delalloc(ni, ntfs_bytes_to_cluster(vol, start),
 				 ntfs_bytes_to_cluster(vol, end - start));
-	/* A buffered write must not copy into these clusters without mapping them. */
-	WRITE_ONCE(ni->alloc_seq, ni->alloc_seq + 1);
 	up_write(&ni->runlist.lock);
 	mutex_unlock(&mrec_ni->mrec_lock);
 }
