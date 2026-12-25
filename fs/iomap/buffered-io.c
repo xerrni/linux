@@ -2083,6 +2083,12 @@ int iomap_writeback_folio(struct iomap_writepage_ctx *wpc, struct folio *folio)
 	iomap_clear_range_dirty(folio, 0, folio_size(folio));
 
 	/*
+	 * Record the error before the writeback bit is cleared: fsync() checks
+	 * for errors as soon as it has waited for that bit.
+	 */
+	mapping_set_error(inode->i_mapping, error);
+
+	/*
 	 * Usually the writeback bit is cleared by the I/O completion handler.
 	 * But we may end up either not actually writing any blocks, or (when
 	 * there are multiple blocks in a folio) all I/O might have finished
@@ -2104,7 +2110,6 @@ int iomap_writeback_folio(struct iomap_writepage_ctx *wpc, struct folio *folio)
 		folio_end_writeback(folio);
 	}
 
-	mapping_set_error(inode->i_mapping, error);
 	return error;
 }
 EXPORT_SYMBOL_GPL(iomap_writeback_folio);
