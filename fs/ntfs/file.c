@@ -1166,6 +1166,12 @@ static void ntfs_write_rollback(struct kiocb *iocb, ssize_t written,
 
 		zend = min(zend, new_data_size);
 		if (zend > zstart) {
+			/*
+			 * If the writeback of a direct write failed, the page
+			 * cache has its data over holes, which the zeroing skips.
+			 */
+			if (iocb->ki_flags & IOCB_DIRECT)
+				truncate_pagecache_range(vi, zstart, zend - 1);
 			err = ntfs_zero_range_unkillable(vi, zstart,
 							 zend - zstart);
 			/* A direct read must not see the old blocks. */
